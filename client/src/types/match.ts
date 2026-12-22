@@ -94,3 +94,36 @@ export interface BallsResponse {
   hasMore: boolean
   balls: BallRecord[]
 }
+
+export type ConnectionStatus =
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'disconnected'
+  | 'error'
+
+export interface MatchSnapshot {
+  matchId: string
+  status: 'upcoming' | 'live' | 'completed'
+  currentInnings: number
+  score: number
+  batRuns: number
+  wickets: number
+  legalBalls: number
+  totalDeliveries: number
+  currentOver: string
+  currentRunRate: number
+  extras: ExtrasBreakdown
+  battingTeam: string
+  bowlingTeam: string
+  currentBatsman: string
+  nonStriker: string
+  currentBowler: string
+  lastSeq: number
+  updatedAt: string
+}
+
+export interface BallWebSocketEvent extends BallRecord {
+  type: 'ball'
+  matchSnapshot?: MatchSnapshot
+}

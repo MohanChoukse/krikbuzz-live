@@ -1,32 +1,33 @@
 # Krikbuzz Live
 
-Krikbuzz Live is a React, TypeScript, and Vite frontend backed by an Express,
-Mongoose, and MongoDB Atlas API. The current backend includes account signup,
-login, session validation, and logout.
+Krikbuzz Live is a real-time cricket match centre built with **React + TypeScript + Vite** on the frontend and **Node.js + Express (CommonJS) + Mongoose + MongoDB Atlas** on the backend. Live ball-by-ball updates are delivered over standard **WebSockets (`ws`)** with race-safe missed-ball replay.
+
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full WebSocket protocol, sequence replay algorithm, race-condition guarantees, and heartbeat/backpressure design.
 
 ## Requirements
 
-- Node.js and npm
+- Node.js (v22+) and npm
 - A MongoDB Atlas connection string
 
 ## Configuration
 
 Create `server/.env` with the backend settings:
 
-- `PORT`
-- `CLIENT_URL`
+- `PORT` (defaults to `5000`)
+- `CLIENT_URL` (defaults to `http://localhost:5173`)
 - `MONGODB_URI`
-- `JWT_SECRET`
+- `JWT_SECRET` (strong private secret, at least 32 characters)
 
 Keep actual credentials in `.env`; environment files are ignored by Git.
-Use a strong, private value for `JWT_SECRET`.
 
-The client uses `http://localhost:5000/api` by default. To use a different API
-base URL, set the optional `VITE_API_URL` in the client environment.
+Optional frontend environment variables:
 
-## Run locally
+- `VITE_API_URL` (defaults to `http://localhost:5000/api` in local dev)
+- `VITE_WS_URL` (optional explicit WebSocket URL; automatically uses `wss://` when served over HTTPS)
 
-In one terminal:
+## Run Locally
+
+Backend:
 
 ```powershell
 cd server
@@ -34,7 +35,7 @@ npm install
 npm start
 ```
 
-In another terminal:
+Frontend (separate terminal):
 
 ```powershell
 cd client
@@ -42,21 +43,40 @@ npm install
 npm run dev
 ```
 
-Open the Vite URL printed in the client terminal (normally
-`http://localhost:5173`).
+Open the Vite URL (normally `http://localhost:5173`). Sign up or log in, then visit `/matches/demo` (or click **Open Live Match Centre →** on the dashboard).
 
-## Authentication API
+## REST & WebSocket Endpoints
 
+**Auth**
 - `POST /api/auth/signup`
 - `POST /api/auth/login`
 - `GET /api/auth/me`
 - `POST /api/auth/logout`
 - `GET /api/health`
 
-The JWT is kept in an HttpOnly cookie. The client sends it automatically with
-credentialed API requests.
+**Matches**
+- `GET /api/matches`
+- `GET /api/matches/:id`
+- `GET /api/matches/:id/balls?since=0&limit=50`
+- `POST /api/matches/:id/simulate` (JWT + admin role required)
 
-## Checks
+**WebSocket (`ws`)**
+- `ws://localhost:5000/ws?matchId=demo&since=0`
+- Automatically uses `wss://` in HTTPS production deployments.
+
+### Quick Browser WebSocket Example
+
+```js
+const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+const socket = new WebSocket(`${protocol}//localhost:5000/ws?matchId=demo&since=0`)
+
+socket.addEventListener('message', (event) => {
+  const ball = JSON.parse(event.data)
+  console.log(`#${ball.seq} ${ball.over}.${ball.ball}: ${ball.summary}`)
+})
+```
+
+## Checks & Tests
 
 ```powershell
 cd server
@@ -67,4 +87,5 @@ npm test
 cd client
 npm run build
 npm run lint
+node --test test/matchWebSocketClient.test.ts
 ```

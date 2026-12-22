@@ -1,0 +1,193 @@
+# Krikbuzz Live — Architecture & Real-Time Delivery
+
+This document describes the WebSocket delivery architecture, monotonic ball sequence guarantees, race-safe reconnection/replay algorithm, and operational safeguards implemented in Krikbuzz Live.
+
+## High-Level Flow
+
+```text
+SimulatorService (3s interval, serialized per match)
+        │
+        ▼
+matchService.generateAndPersistNextBall()
+  1. Calculate over/ball from scoringService
+  2. Atomically allocate seq via SequenceCounter ($inc)
+  3. Persist Ball document (unique index: { matchId, seq })
+  4. Recalculate & persist Match snapshot via scoringService
+        │
+        ▼  (ONLY after MongoDB writes succeed)
+websocketService.publishBall(ball, matchSnapshot)
+        │
+        ▼
+Standard WebSocketServer (/ws on the shared Node http.Server)
+        │
+        ▼
+React MatchCentrePage + useMatchWebSocket + MatchWebSocketController
+  - Validates event schema
+  - Deduplicates seq <= lastProcessedSeq
+  - Detects gaps (seq > lastProcessedSeq + 1) and recovers via REST replay
+  - Updates scoreboard from server-computed matchSnapshot
+```
+
+No Socket.IO or polling fallback loop is used. The single Node `http.Server` hosts both Express REST routes (`/api/*`) and the `ws` WebSocket endpoint (`/ws`).
+
+---
+
+## WebSocket Endpoint & Query Parameters
+
+- **Development:** `ws://localhost:5000/ws?matchId=demo&since=0`
+- **Production (HTTPS):** `wss://<host>/ws?matchId=<id>&since=<lastSeq>`
+
+| Parameter | Required | Validation | Notes |
+| --- | --- | --- | --- |
+| `matchId` | Yes | `/^[a-zA-Z0-9_-]{1,64}$/` | Must reference an existing match in MongoDB |
+| `since` | No | Non-negative safe integer (default `0`) | Client's last successfully processed `seq` |
+
+### Close Codes
+
+| Code | Meaning |
+| --- | --- |
+| `1000` | Normal close (unmount or test shutdown) |
+| `1001` | Server shutting down gracefully |
+| `1008` | Invalid or missing `matchId` or `since` query parameter |
+| `1011` | Unexpected internal replay failure (client should reconnect) |
+| `1013` | Backpressure / replay buffer limit exceeded (slow client disconnected safely) |
+| `4404` | Match not found |
+
+---
+
+## Ball Event Format
+
+Every live and replayed WebSocket message uses a canonical JSON format derived from the existing `Ball` Mongoose model:
+
+```json
+{
+  "type": "ball",
+  "seq": 101,
+  "matchId": "demo",
+  "innings": 1,
+  "over": 5,
+  "ball": 2,
+  "batter": "Virat Kohli",
+  "bowler": "Mitchell Starc",
+  "runs": 4,
+  "extras": 0,
+  "extraType": "none",
+  "wicket": false,
+  "wicketType": null,
+  "legalDelivery": true,
+  "totalRuns": 4,
+  "summary": "Four!",
+  "timestamp": "2026-12-23T01:20:00.000Z",
+  "matchSnapshot": {
+    "matchId": "demo",
+    "status": "live",
+    "currentInnings": 1,
+    "score": 45,
+    "batRuns": 42,
+    "wickets": 1,
+    "legalBalls": 32,
+    "totalDeliveries": 34,
+    "currentOver": "5.2",
+    "currentRunRate": 8.44,
+    "extras": { "total": 3, "wides": 2, "noBalls": 1, "byes": 0, "legByes": 0 },
+    "battingTeam": "India",
+    "bowlingTeam": "Australia",
+    "currentBatsman": "Virat Kohli",
+    "nonStriker": "Rohit Sharma",
+    "currentBowler": "Mitchell Starc",
+    "lastSeq": 101,
+    "updatedAt": "2026-12-23T01:20:00.000Z"
+  }
+}
+```
+
+- Live events broadcast immediately after persistence include `matchSnapshot` (computed exclusively by `scoringService`) so the frontend updates the scoreboard without duplicating scoring math in React.
+- Historical replay events read directly from MongoDB omit `matchSnapshot`; the frontend performs a single debounced `GET /api/matches/:id` sync to refresh the authoritative scoreboard.
+
+---
+
+## Sequence-Number Behavior
+
+- Each match has a dedicated atomic counter in the `SequenceCounter` collection (`_id: "ball_seq:<matchId>"`).
+- `getNextSequence(matchId)` atomically executes `findOneAndUpdate(..., { $inc: { seq: 1 } }, { upsert: true })`. The first ball receives `seq = 1`.
+- The `Ball` collection enforces a unique compound index `{ matchId: 1, seq: 1 }` and an innings query index `{ matchId: 1, innings: 1, seq: 1 }`.
+- On server startup, `ensureDemoMatch()` runs `syncSequenceFloor()` using `$max` against the highest persisted `Ball.seq`, guaranteeing sequences never reset after a restart.
+
+---
+
+## Race-Safe Reconnection & Replay Algorithm
+
+A naive "fetch missed balls, then subscribe" approach can lose balls persisted between the DB query and subscription. `server/src/services/websocketService.js` implements a strict 6-step protocol:
+
+1. **Step A — Subscribe first:** Immediately register the connection in `subscribers.get(matchId)` with `mode = "replaying"`, an empty `replayBuffer`, and `lastSentSeq = since`. Any newly persisted ball arriving during replay is buffered instead of sent directly.
+2. **Step B — Capture persisted high-water mark:** Query MongoDB for the highest persisted `seq` for `matchId` (`highWaterMark`).
+3. **Step C — Paginated fetch:** While `cursor < highWaterMark`, query MongoDB for `{ matchId, seq: { $gt: cursor, $lte: highWaterMark } }` sorted ascending by `seq`, capped at `replayPageSize` (default `200`).
+4. **Step D — Send replay:** Stream each replayed ball in ascending order, skipping any `seq <= lastSentSeq`, updating `lastSentSeq` after each send.
+5. **Step E — Atomic buffer flush:** Synchronously (with no `await` inside the flush block) sort `replayBuffer` ascending by `seq`, drop any event with `seq <= highWaterMark` or `seq <= lastSentSeq`, and send the remaining events in order.
+6. **Step F — Transition to live:** Flip `mode = "live"`. Subsequent calls to `publishBall()` send directly when `event.seq > lastSentSeq`.
+
+### Why No Ball Is Lost or Duplicated
+
+- **Event arrives before `highWaterMark` capture:** Buffered in Step A, also included in `highWaterMark` replay (Steps C–D). Step E discards the duplicate because `seq <= highWaterMark` and `seq <= lastSentSeq`.
+- **Event arrives during replay (after `highWaterMark`):** Not in the DB replay range, buffered in Step A, flushed in Step E in ascending order.
+- **Same event appears in both replay and buffer:** Sent once during Step D; skipped in Step E.
+- **Multiple out-of-order buffered events:** Sorted by `seq` ascending before flushing.
+- **No missed balls (`since >= highWaterMark`):** Replay loop does not query pages; `lastSentSeq` stays at `since` (preventing stale replays when ahead of DB).
+- **Client disconnects mid-replay:** `close` listener marks `mode = "closed"`, clears `replayBuffer`, removes the client from `subscribers`, and replay exits on the next check.
+
+---
+
+## Frontend Reconnection, Deduplication & Gap Recovery
+
+`client/src/lib/matchWebSocketClient.ts` (wrapped by `useMatchWebSocket.ts`) manages native browser WebSocket state:
+
+- **URL generation:** Uses `VITE_WS_URL` if provided; otherwise converts `VITE_API_URL` (`http:` → `ws:`, `https:` → `wss:`) or derives from `window.location` in production, always upgrading to `wss://` on HTTPS.
+- **Exponential backoff:** `1s → 2s → 4s → 8s → 16s → 30s` (max). Resets to `1s` after a connection stays open stably for `5s`.
+- **Single loop & unmount cleanup:** Prevents parallel sockets or reconnect timers; `dispose()` closes the socket cleanly and blocks further reconnects.
+- **Deduplication & gap recovery:**
+  - `seq <= lastProcessedSeq`: ignored.
+  - `seq === lastProcessedSeq + 1`: processed immediately.
+  - `seq > lastProcessedSeq + 1`: buffered while `recoverMissingBalls(lastProcessedSeq)` fetches missing balls via paginated `GET /api/matches/:id/balls?since=<lastProcessedSeq>`. Recovered balls and buffered events are flushed contiguously in ascending order.
+- **Connection indicator:** Reflects live socket state (`LIVE · Connected`, `Connecting...`, `Reconnecting...`, `Connection error`, `Disconnected`) and never shows `LIVE` when disconnected.
+
+---
+
+## Heartbeat, Backpressure & Error Handling
+
+- **Ping/Pong heartbeat:** Runs every `30s` (unref'd timer). Clients failing to answer a ping before the next sweep are terminated and removed.
+- **Payload limit:** Incoming client frames capped at `16 KiB`.
+- **Slow-client backpressure:** Before sending, if `ws.bufferedAmount > 1 MiB` (or if `replayBuffer.length >= 500` during replay), the slow client is cleanly closed with `1013` so it can reconnect and replay without affecting other clients or growing memory unboundedly.
+- **Simulator isolation:** `simulatorService.notifyBallPersisted()` wraps WebSocket emission in `try/catch`; broadcast failures never stop simulation. Failed MongoDB writes never trigger broadcasts.
+- **Graceful shutdown:** `SIGINT` and `SIGTERM` stop the simulator, clear the listener, close all WebSocket clients with `1001`, close the HTTP server, and disconnect MongoDB.
+
+---
+
+## Testing WebSockets Locally
+
+### Native Browser Example
+
+```js
+const ws = new WebSocket('ws://localhost:5000/ws?matchId=demo&since=0')
+
+ws.onopen = () => console.log('Connected')
+ws.onmessage = (event) => {
+  const msg = JSON.parse(event.data)
+  if (msg.type === 'ball') {
+    console.log(`seq=${msg.seq} ${msg.over}.${msg.ball} ${msg.summary}`)
+  }
+}
+ws.onclose = (event) => console.log('Closed:', event.code, event.reason)
+```
+
+### Automated Tests
+
+- Backend (auth, scoring, match APIs, WebSocket validation, live broadcast, isolation, heartbeat, backpressure, shutdown, and deterministic replay race-condition tests):
+  ```powershell
+  cd server
+  npm test
+  ```
+- Frontend WebSocket controller unit tests (URL builder, HTTPS `wss://` upgrade, payload validation, dedupe, gap recovery, backoff, dispose):
+  ```powershell
+  cd client
+  node --test test/matchWebSocketClient.test.ts
+  ```

@@ -60,6 +60,30 @@ function createOutcomeGenerator({ random = Math.random } = {}) {
 class MatchSimulatorService {
   constructor() {
     this.loops = new Map();
+    this.onBallPersisted = null;
+  }
+
+  /**
+   * Registers a callback invoked ONLY after a ball and its match update
+   * have been successfully persisted to MongoDB.
+   * Listener errors are isolated so they never interrupt simulation.
+   */
+  setOnBallPersisted(handler) {
+    this.onBallPersisted = typeof handler === "function" ? handler : null;
+  }
+
+  notifyBallPersisted(result, entry) {
+    if (!this.onBallPersisted) {
+      return;
+    }
+    try {
+      this.onBallPersisted(result);
+    } catch (error) {
+      const logger = entry?.logger || console;
+      logger.error(
+        `[Simulator:${result?.ball?.matchId || "unknown"}] Post-persist listener error: ${error?.name || "Error"}`,
+      );
+    }
   }
 
   getOrCreateEntry(matchId) {
@@ -115,6 +139,8 @@ class MatchSimulatorService {
       entry.lastError = null;
       entry.lastBallSeq = result.ball.seq;
       entry.lastTickAt = new Date().toISOString();
+      // Only broadcast after Ball.create and Match update have both succeeded.
+      this.notifyBallPersisted(result, entry);
       return result;
     })();
 

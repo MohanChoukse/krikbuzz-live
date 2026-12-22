@@ -6,6 +6,7 @@ import { CurrentPlayers } from '../components/match/CurrentPlayers'
 import { LiveScoreboard } from '../components/match/LiveScoreboard'
 import { MatchHeader } from '../components/match/MatchHeader'
 import { RecentBalls } from '../components/match/RecentBalls'
+import { useMatchWebSocket } from '../hooks/useMatchWebSocket'
 import { ApiError } from '../lib/api'
 import {
   fetchMatch,
@@ -13,97 +14,143 @@ import {
   mergeBallsBySeq,
 } from '../lib/matchesApi'
 import '../styles/matchCentre.css'
-import type { BallRecord, MatchDetails, SimulatorStatus } from '../types/match'
+import type {
+  BallRecord,
+  BallWebSocketEvent,
+  MatchDetails,
+} from '../types/match'
 
-const POLL_INTERVAL_MS = 2500
 const INITIAL_BALL_LIMIT = 200
-const INCREMENTAL_BALL_LIMIT = 50
+const MAX_RECOVERY_PAGES = 10
+
+async function fetchAllBallsSince(
+  matchId: string,
+  since: number,
+  isStillActive: () => boolean,
+): Promise<BallRecord[]> {
+  let cursor = since
+  let hasMore = true
+  let pages = 0
+  const collected: BallRecord[] = []
+
+  while (hasMore && pages < MAX_RECOVERY_PAGES) {
+    const page = await fetchMatchBalls(matchId, {
+      since: cursor,
+      limit: INITIAL_BALL_LIMIT,
+    })
+    if (!isStillActive()) {
+      return collected
+    }
+    if (page.balls.length === 0) {
+      break
+    }
+    collected.push(...page.balls)
+    cursor = page.balls[page.balls.length - 1].seq
+    hasMore = page.hasMore
+    pages += 1
+  }
+
+  return collected
+}
 
 export function MatchCentrePage() {
   const { matchId = 'demo' } = useParams<{ matchId: string }>()
   const { user } = useAuth()
 
   const [match, setMatch] = useState<MatchDetails | null>(null)
-  const [simulator, setSimulator] = useState<SimulatorStatus | null>(null)
   const [balls, setBalls] = useState<BallRecord[]>([])
   const [isLoading, setIsLoading] = useState(true)
   const [isRefreshing, setIsRefreshing] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [pollError, setPollError] = useState<string | null>(null)
+  const [refreshError, setRefreshError] = useState<string | null>(null)
   const [isNotFound, setIsNotFound] = useState(false)
+  const [wsInitialSeq, setWsInitialSeq] = useState<number | null>(null)
 
-  const lastSeqRef = useRef(0)
-  const isFetchingRef = useRef(false)
   const activeMatchIdRef = useRef(matchId)
+  const lastSeqRef = useRef(0)
+  const matchRefreshTimerRef = useRef<number | null>(null)
 
-  const syncMatchData = useCallback(
+  const scheduleMatchSummaryRefresh = useCallback((targetMatchId: string) => {
+    if (matchRefreshTimerRef.current !== null) {
+      return
+    }
+    matchRefreshTimerRef.current = window.setTimeout(() => {
+      matchRefreshTimerRef.current = null
+      void fetchMatch(targetMatchId)
+        .then((response) => {
+          if (activeMatchIdRef.current !== targetMatchId) {
+            return
+          }
+          setMatch((prev) => {
+            if (!prev || response.match.lastSeq >= prev.lastSeq) {
+              return response.match
+            }
+            return prev
+          })
+        })
+        .catch(() => {
+          // Keep existing UI state; next live snapshot or manual refresh will resync.
+        })
+    }, 150)
+  }, [])
+
+  const loadMatchData = useCallback(
     async ({ initial = false, manual = false } = {}) => {
-      if (isFetchingRef.current) {
-        return
-      }
-      isFetchingRef.current = true
       const requestedMatchId = matchId
 
       if (initial) {
         setIsLoading(true)
         setError(null)
         setIsNotFound(false)
+        setWsInitialSeq(null)
       } else if (manual) {
         setIsRefreshing(true)
       }
 
       try {
         const since = initial ? 0 : lastSeqRef.current
-        const limit = initial ? INITIAL_BALL_LIMIT : INCREMENTAL_BALL_LIMIT
-
-        const [matchResponse, ballsResponse] = await Promise.all([
+        const [matchResponse, incomingBalls] = await Promise.all([
           fetchMatch(requestedMatchId),
-          fetchMatchBalls(requestedMatchId, { since, limit }),
+          fetchAllBallsSince(
+            requestedMatchId,
+            since,
+            () => activeMatchIdRef.current === requestedMatchId,
+          ),
         ])
 
         if (activeMatchIdRef.current !== requestedMatchId) {
           return
         }
 
-        // If the server already has more balls than the first page, catch up cleanly.
-        let incomingBalls = ballsResponse.balls
-        let hasMore = ballsResponse.hasMore
-        let cursor =
+        const highestIncomingSeq =
           incomingBalls.length > 0
             ? incomingBalls[incomingBalls.length - 1].seq
-            : since
-
-        let pagesFetched = 0
-        while (hasMore && pagesFetched < 10) {
-          const nextPage = await fetchMatchBalls(requestedMatchId, {
-            since: cursor,
-            limit: INITIAL_BALL_LIMIT,
-          })
-          if (activeMatchIdRef.current !== requestedMatchId) {
-            return
-          }
-          if (nextPage.balls.length === 0) {
-            break
-          }
-          incomingBalls = incomingBalls.concat(nextPage.balls)
-          cursor = nextPage.balls[nextPage.balls.length - 1].seq
-          hasMore = nextPage.hasMore
-          pagesFetched += 1
-        }
+            : 0
+        const latestBallSeq = initial
+          ? highestIncomingSeq
+          : Math.max(lastSeqRef.current, highestIncomingSeq)
+        const latestSeq = Math.max(latestBallSeq, matchResponse.match.lastSeq)
 
         setMatch(matchResponse.match)
-        setSimulator(matchResponse.simulator)
         setBalls((prev) => {
-          const merged = initial
+          const next = initial
             ? mergeBallsBySeq([], incomingBalls)
             : mergeBallsBySeq(prev, incomingBalls)
-          if (merged.length > 0) {
-            lastSeqRef.current = merged[merged.length - 1].seq
+          if (next.length > 0) {
+            lastSeqRef.current = Math.max(
+              lastSeqRef.current,
+              next[next.length - 1].seq,
+            )
           }
-          return merged
+          return next
         })
+        lastSeqRef.current = Math.max(lastSeqRef.current, latestSeq)
+
+        if (initial) {
+          setWsInitialSeq(latestBallSeq)
+        }
         setError(null)
-        setPollError(null)
+        setRefreshError(null)
         setIsNotFound(false)
       } catch (caught) {
         if (activeMatchIdRef.current !== requestedMatchId) {
@@ -113,6 +160,7 @@ export function MatchCentrePage() {
         if (caught instanceof ApiError && caught.status === 404) {
           setIsNotFound(true)
           setMatch(null)
+          setWsInitialSeq(null)
           setError('This match could not be found.')
           return
         }
@@ -125,55 +173,149 @@ export function MatchCentrePage() {
         if (initial) {
           setError(message)
         } else {
-          setPollError(message)
+          setRefreshError(message)
         }
       } finally {
         if (activeMatchIdRef.current === requestedMatchId) {
           setIsLoading(false)
           setIsRefreshing(false)
         }
-        isFetchingRef.current = false
       }
     },
     [matchId],
   )
+
+  const handleBallEvent = useCallback(
+    (event: BallWebSocketEvent) => {
+      if (activeMatchIdRef.current !== event.matchId) {
+        return
+      }
+
+      const { type: _eventType, matchSnapshot, ...ballRecord } = event
+      void _eventType
+
+      setBalls((prev) => {
+        const next = mergeBallsBySeq(prev, [ballRecord])
+        if (next.length > 0) {
+          lastSeqRef.current = Math.max(
+            lastSeqRef.current,
+            next[next.length - 1].seq,
+          )
+        }
+        return next
+      })
+
+      if (matchSnapshot) {
+        setMatch((prev) => {
+          if (!prev) {
+            return null
+          }
+          if (matchSnapshot.lastSeq < prev.lastSeq) {
+            return prev
+          }
+          return {
+            ...prev,
+            status: matchSnapshot.status,
+            currentInnings: matchSnapshot.currentInnings,
+            score: matchSnapshot.score,
+            batRuns: matchSnapshot.batRuns,
+            wickets: matchSnapshot.wickets,
+            legalBalls: matchSnapshot.legalBalls,
+            totalDeliveries: matchSnapshot.totalDeliveries,
+            currentOver: matchSnapshot.currentOver,
+            currentRunRate: matchSnapshot.currentRunRate,
+            extras: matchSnapshot.extras,
+            battingTeam: matchSnapshot.battingTeam,
+            bowlingTeam: matchSnapshot.bowlingTeam,
+            currentBatsman: matchSnapshot.currentBatsman,
+            nonStriker: matchSnapshot.nonStriker,
+            currentBowler: matchSnapshot.currentBowler,
+            lastSeq: matchSnapshot.lastSeq,
+            updatedAt: matchSnapshot.updatedAt,
+          }
+        })
+      } else {
+        // Replayed historical balls omit matchSnapshot — sync authoritative score from backend.
+        scheduleMatchSummaryRefresh(event.matchId)
+      }
+
+      setRefreshError(null)
+    },
+    [scheduleMatchSummaryRefresh],
+  )
+
+  const recoverMissingBalls = useCallback(
+    async (fromSeq: number): Promise<BallRecord[]> => {
+      const requestedMatchId = activeMatchIdRef.current
+      const recovered = await fetchAllBallsSince(
+        requestedMatchId,
+        fromSeq,
+        () => activeMatchIdRef.current === requestedMatchId,
+      )
+      scheduleMatchSummaryRefresh(requestedMatchId)
+      return recovered
+    },
+    [scheduleMatchSummaryRefresh],
+  )
+
+  const { connectionStatus, reconnectAttempt, reconnectNow, syncProcessedSeq } =
+    useMatchWebSocket({
+      matchId,
+      initialSeq: wsInitialSeq ?? 0,
+      enabled: wsInitialSeq !== null && Boolean(match) && !isNotFound,
+      onBallEvent: handleBallEvent,
+      recoverMissingBalls,
+    })
+
+  // Initial load on mount or matchId route change.
+  const initialLoadRef = useRef(loadMatchData)
+  useEffect(() => {
+    initialLoadRef.current = loadMatchData
+  }, [loadMatchData])
 
   useEffect(() => {
     activeMatchIdRef.current = matchId
     lastSeqRef.current = 0
 
     let cancelled = false
-    const startFetch = async () => {
+    const run = async () => {
       if (cancelled) return
-      await syncMatchData({ initial: true })
+      await initialLoadRef.current({ initial: true })
     }
-    void startFetch()
-
-    // Polling loop kept isolated so WebSocket push/replay can replace it in Task 3.
-    const intervalId = window.setInterval(() => {
-      if (!cancelled && document.visibilityState === 'visible') {
-        void syncMatchData()
-      }
-    }, POLL_INTERVAL_MS)
+    void run()
 
     return () => {
       cancelled = true
-      window.clearInterval(intervalId)
+      if (matchRefreshTimerRef.current !== null) {
+        window.clearTimeout(matchRefreshTimerRef.current)
+        matchRefreshTimerRef.current = null
+      }
     }
-  }, [matchId, syncMatchData])
+  }, [matchId])
 
-  function handleRetry() {
-    void syncMatchData({ initial: !match, manual: Boolean(match) })
+  async function handleRefresh() {
+    if (!match) {
+      await loadMatchData({ initial: true })
+      return
+    }
+    await loadMatchData({ manual: true })
+    syncProcessedSeq(lastSeqRef.current)
+    if (connectionStatus !== 'connected') {
+      reconnectNow()
+    }
   }
 
   return (
     <div className="match-shell">
       <MatchHeader
+        connectionStatus={connectionStatus}
         isAuthenticated={Boolean(user)}
         isRefreshing={isRefreshing}
         match={match}
-        onRefresh={handleRetry}
-        simulator={simulator}
+        onRefresh={() => {
+          void handleRefresh()
+        }}
+        reconnectAttempt={reconnectAttempt}
       />
 
       <main aria-live="polite" className="match-container">
@@ -188,7 +330,9 @@ export function MatchCentrePage() {
             <p>{error}</p>
             <button
               className="retry-button"
-              onClick={handleRetry}
+              onClick={() => {
+                void handleRefresh()
+              }}
               type="button"
             >
               Retry
@@ -207,12 +351,14 @@ export function MatchCentrePage() {
               </div>
             </section>
 
-            {pollError && (
+            {refreshError && (
               <div className="inline-error-banner" role="alert">
-                <span>Live update interrupted: {pollError}</span>
+                <span>Live sync warning: {refreshError}</span>
                 <button
                   className="match-refresh-btn"
-                  onClick={handleRetry}
+                  onClick={() => {
+                    void handleRefresh()
+                  }}
                   type="button"
                 >
                   Retry
@@ -230,7 +376,9 @@ export function MatchCentrePage() {
             <p>There is currently no active match data for this ID.</p>
             <button
               className="retry-button"
-              onClick={handleRetry}
+              onClick={() => {
+                void handleRefresh()
+              }}
               type="button"
             >
               Retry

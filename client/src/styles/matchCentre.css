@@ -120,9 +120,41 @@
   color: #c6f64e;
 }
 
+.match-status-pill-live {
+  background: #14221d;
+  color: #c6f64e;
+}
+
+.match-status-pill-reconnecting {
+  background: #fff3d6;
+  color: #8a5600;
+  border: 1px solid #f4d282;
+}
+
+.match-status-pill-reconnecting .match-status-dot {
+  background: #d98200;
+  box-shadow: none;
+}
+
+.match-status-pill-error {
+  background: #fff0ef;
+  color: #a61e1e;
+  border: 1px solid #f7d0cd;
+}
+
+.match-status-pill-error .match-status-dot {
+  background: #c62828;
+  box-shadow: none;
+}
+
 .match-status-pill-muted {
   background: #eef1ea;
   color: #4f5b51;
+}
+
+.match-status-pill-muted .match-status-dot {
+  background: #7d877b;
+  box-shadow: none;
 }
 
 .match-status-dot {
@@ -131,6 +163,9 @@
   border-radius: 50%;
   background: #c6f64e;
   box-shadow: 0 0 0 4px rgba(198, 246, 78, 0.22);
+}
+
+.match-status-dot-pulse {
   animation: krikbuzz-pulse 1.6s ease-in-out infinite;
 }
 

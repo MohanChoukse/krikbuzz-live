@@ -1,22 +1,65 @@
 import { Link } from 'react-router-dom'
-import type { MatchDetails, SimulatorStatus } from '../../types/match'
+import type { ConnectionStatus, MatchDetails } from '../../types/match'
 
 interface MatchHeaderProps {
   match: MatchDetails | null
-  simulator: SimulatorStatus | null
+  connectionStatus: ConnectionStatus
+  reconnectAttempt: number
   isAuthenticated: boolean
   isRefreshing: boolean
   onRefresh: () => void
 }
 
+function getConnectionBadgeMeta(
+  status: ConnectionStatus,
+  reconnectAttempt: number,
+): { label: string; modifier: string; showPulse: boolean } {
+  switch (status) {
+    case 'connected':
+      return {
+        label: 'LIVE · Connected',
+        modifier: 'match-status-pill-live',
+        showPulse: true,
+      }
+    case 'reconnecting':
+      return {
+        label:
+          reconnectAttempt > 0
+            ? `Reconnecting... (${reconnectAttempt})`
+            : 'Reconnecting...',
+        modifier: 'match-status-pill-reconnecting',
+        showPulse: false,
+      }
+    case 'connecting':
+      return {
+        label: 'Connecting...',
+        modifier: 'match-status-pill-muted',
+        showPulse: false,
+      }
+    case 'error':
+      return {
+        label: 'Connection error',
+        modifier: 'match-status-pill-error',
+        showPulse: false,
+      }
+    default:
+      return {
+        label: 'Disconnected',
+        modifier: 'match-status-pill-muted',
+        showPulse: false,
+      }
+  }
+}
+
 export function MatchHeader({
   match,
-  simulator,
+  connectionStatus,
+  reconnectAttempt,
   isAuthenticated,
   isRefreshing,
   onRefresh,
 }: MatchHeaderProps) {
-  const isLive = match?.status === 'live' && (simulator?.running ?? true)
+  const badge = getConnectionBadgeMeta(connectionStatus, reconnectAttempt)
 
   return (
     <header className="match-topbar">
@@ -30,11 +73,15 @@ export function MatchHeader({
         </Link>
         {match && (
           <span
-            className={`match-status-pill match-topbar-status${isLive ? '' : ' match-status-pill-muted'}`}
+            aria-label={`Connection status: ${badge.label}`}
+            className={`match-status-pill match-topbar-status ${badge.modifier}`}
             role="status"
           >
-            {isLive && <span aria-hidden="true" className="match-status-dot" />}
-            {isLive ? 'Live' : match.status}
+            <span
+              aria-hidden="true"
+              className={`match-status-dot${badge.showPulse ? ' match-status-dot-pulse' : ''}`}
+            />
+            {badge.label}
           </span>
         )}
       </div>
