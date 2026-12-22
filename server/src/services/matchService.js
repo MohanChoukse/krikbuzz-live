@@ -1,0 +1,452 @@
+const Ball = require("../models/Ball");
+const Match = require("../models/Match");
+const {
+  getNextSequence,
+  syncSequenceFloor,
+} = require("../models/SequenceCounter");
+const {
+  applyBallToScore,
+  calculateInningsScore,
+  calculateOverAndBall,
+  describeBallOutcome,
+  normalizeDelivery,
+} = require("./scoringService");
+
+const DEMO_MATCH_ID = "demo";
+const WICKETS_PER_INNINGS = 10;
+
+const DEMO_MATCH_TEMPLATE = {
+  matchId: DEMO_MATCH_ID,
+  title: "India vs Australia",
+  format: "T20 Live Demo",
+  venue: "Melbourne Cricket Ground",
+  teams: {
+    home: {
+      name: "India",
+      shortName: "IND",
+      players: [
+        "Rohit Sharma",
+        "Yashasvi Jaiswal",
+        "Virat Kohli",
+        "Suryakumar Yadav",
+        "Rishabh Pant",
+        "Hardik Pandya",
+        "Ravindra Jadeja",
+        "Axar Patel",
+        "Kuldeep Yadav",
+        "Jasprit Bumrah",
+        "Mohammed Siraj",
+      ],
+    },
+    away: {
+      name: "Australia",
+      shortName: "AUS",
+      players: [
+        "Travis Head",
+        "David Warner",
+        "Mitchell Marsh",
+        "Glenn Maxwell",
+        "Marcus Stoinis",
+        "Josh Inglis",
+        "Tim David",
+        "Pat Cummins",
+        "Mitchell Starc",
+        "Adam Zampa",
+        "Josh Hazlewood",
+      ],
+    },
+  },
+  status: "live",
+  currentInnings: 1,
+  score: 0,
+  wickets: 0,
+  legalBalls: 0,
+  currentOver: "0.0",
+  currentRunRate: 0,
+  extras: {
+    total: 0,
+    wides: 0,
+    noBalls: 0,
+    byes: 0,
+    legByes: 0,
+  },
+  battingTeam: "India",
+  bowlingTeam: "Australia",
+  currentBatsman: "Rohit Sharma",
+  nonStriker: "Yashasvi Jaiswal",
+  currentBowler: "Mitchell Starc",
+  lastSeq: 0,
+};
+
+function getTeamByName(match, teamName) {
+  if (match.teams.home.name === teamName) {
+    return match.teams.home;
+  }
+  return match.teams.away;
+}
+
+function getOpposingTeam(match, teamName) {
+  if (match.teams.home.name === teamName) {
+    return match.teams.away;
+  }
+  return match.teams.home;
+}
+
+function pickNextBowler(bowlingTeam, currentBowler, overIndex) {
+  const bowlers = bowlingTeam.players.slice(-5);
+  if (bowlers.length === 0) {
+    return currentBowler;
+  }
+  return bowlers[overIndex % bowlers.length];
+}
+
+function pickNextBatter(battingTeam, wicketsCount, nonStriker) {
+  const players = battingTeam.players;
+  if (players.length === 0) {
+    return nonStriker || "Batter";
+  }
+  const nextIndex = Math.min(players.length - 1, wicketsCount + 1);
+  const candidate = players[nextIndex];
+  if (candidate === nonStriker) {
+    return players[(nextIndex + 1) % players.length];
+  }
+  return candidate;
+}
+
+function formatBallDTO(ball) {
+  return {
+    id: ball._id ? ball._id.toString() : undefined,
+    matchId: ball.matchId,
+    seq: ball.seq,
+    innings: ball.innings,
+    over: ball.over,
+    ball: ball.ball,
+    batter: ball.batter,
+    bowler: ball.bowler,
+    runs: ball.runs,
+    extras: ball.extras,
+    extraType: ball.extraType,
+    wicket: ball.wicket,
+    wicketType: ball.wicketType ?? null,
+    legalDelivery: ball.legalDelivery,
+    totalRuns: ball.totalRuns,
+    summary: describeBallOutcome(ball),
+    timestamp: ball.timestamp,
+  };
+}
+
+function formatMatchDTO(match, calculatedScore) {
+  return {
+    matchId: match.matchId,
+    title: match.title,
+    format: match.format,
+    venue: match.venue,
+    teams: {
+      home: {
+        name: match.teams.home.name,
+        shortName: match.teams.home.shortName,
+      },
+      away: {
+        name: match.teams.away.name,
+        shortName: match.teams.away.shortName,
+      },
+    },
+    status: match.status,
+    currentInnings: match.currentInnings,
+    score: calculatedScore.runs,
+    batRuns: calculatedScore.batRuns,
+    wickets: calculatedScore.wickets,
+    legalBalls: calculatedScore.legalBalls,
+    totalDeliveries: calculatedScore.totalDeliveries,
+    currentOver: calculatedScore.over,
+    currentRunRate: calculatedScore.runRate,
+    extras: calculatedScore.extras,
+    battingTeam: match.battingTeam,
+    bowlingTeam: match.bowlingTeam,
+    currentBatsman: match.currentBatsman,
+    nonStriker: match.nonStriker,
+    currentBowler: match.currentBowler,
+    lastSeq: Math.max(match.lastSeq || 0, calculatedScore.lastSeq || 0),
+    createdAt: match.createdAt,
+    updatedAt: match.updatedAt,
+  };
+}
+
+async function getLatestPersistedSeq(matchId) {
+  const latestBall = await Ball.findOne({ matchId })
+    .sort({ seq: -1 })
+    .select("seq")
+    .lean();
+  return latestBall ? latestBall.seq : 0;
+}
+
+/**
+ * Idempotently creates the persistent demo match if missing and ensures the
+ * atomic sequence counter is never behind any persisted ball.
+ */
+async function ensureDemoMatch() {
+  let match;
+  try {
+    match = await Match.findOneAndUpdate(
+      { matchId: DEMO_MATCH_ID },
+      { $setOnInsert: DEMO_MATCH_TEMPLATE },
+      { upsert: true, returnDocument: "after" },
+    );
+  } catch (error) {
+    if (error && error.code === 11000) {
+      match = await Match.findOne({ matchId: DEMO_MATCH_ID });
+    } else {
+      throw error;
+    }
+  }
+
+  const maxBallSeq = await getLatestPersistedSeq(DEMO_MATCH_ID);
+  const floorSeq = Math.max(maxBallSeq, match.lastSeq || 0);
+  await syncSequenceFloor(DEMO_MATCH_ID, floorSeq);
+
+  if (floorSeq > (match.lastSeq || 0)) {
+    const score = await calculateCurrentScoreFromDB(
+      DEMO_MATCH_ID,
+      match.currentInnings,
+    );
+    match = await Match.findOneAndUpdate(
+      { matchId: DEMO_MATCH_ID },
+      {
+        $set: {
+          score: score.runs,
+          wickets: score.wickets,
+          legalBalls: score.legalBalls,
+          currentOver: score.over,
+          currentRunRate: score.runRate,
+          extras: score.extras,
+          lastSeq: floorSeq,
+        },
+      },
+      { returnDocument: "after" },
+    );
+  }
+
+  return match;
+}
+
+async function calculateCurrentScoreFromDB(matchId, innings) {
+  const balls = await Ball.find({ matchId, innings })
+    .sort({ seq: 1 })
+    .select("innings seq runs extras extraType wicket legalDelivery totalRuns")
+    .lean();
+
+  return calculateInningsScore(balls, innings);
+}
+
+async function getMatchWithScore(matchId) {
+  const match = await Match.findOne({ matchId }).lean();
+  if (!match) {
+    return null;
+  }
+
+  const [score, latestSeq] = await Promise.all([
+    calculateCurrentScoreFromDB(matchId, match.currentInnings),
+    getLatestPersistedSeq(matchId),
+  ]);
+
+  const dto = formatMatchDTO(match, score);
+  dto.lastSeq = Math.max(dto.lastSeq, latestSeq);
+  return dto;
+}
+
+async function listMatchesWithScores() {
+  const matches = await Match.find().sort({ createdAt: 1 }).lean();
+  return Promise.all(
+    matches.map(async (match) => {
+      const [score, latestSeq] = await Promise.all([
+        calculateCurrentScoreFromDB(match.matchId, match.currentInnings),
+        getLatestPersistedSeq(match.matchId),
+      ]);
+      const dto = formatMatchDTO(match, score);
+      dto.lastSeq = Math.max(dto.lastSeq, latestSeq);
+      return dto;
+    }),
+  );
+}
+
+async function getBallsByMatch(matchId, { since = 0, limit = 50 } = {}) {
+  const rows = await Ball.find({
+    matchId,
+    seq: { $gt: since },
+  })
+    .sort({ seq: 1 })
+    .limit(limit + 1)
+    .lean();
+
+  const hasMore = rows.length > limit;
+  const page = hasMore ? rows.slice(0, limit) : rows;
+  return {
+    balls: page.map(formatBallDTO),
+    hasMore,
+  };
+}
+
+/**
+ * Persists a single ball with an atomically allocated monotonic sequence number.
+ * Safe under concurrent callers thanks to SequenceCounter + unique (matchId, seq) index.
+ */
+async function createBallWithNextSeq(matchId, ballPayload) {
+  const normalized = normalizeDelivery(ballPayload);
+  const seq = await getNextSequence(matchId);
+
+  const ball = await Ball.create({
+    matchId,
+    seq,
+    innings: ballPayload.innings,
+    over: ballPayload.over,
+    ball: ballPayload.ball,
+    batter: ballPayload.batter,
+    bowler: ballPayload.bowler,
+    runs: normalized.runs,
+    extras: normalized.extras,
+    extraType: normalized.extraType,
+    wicket: normalized.wicket,
+    wicketType: normalized.wicketType,
+    legalDelivery: normalized.legalDelivery,
+    totalRuns: normalized.totalRuns,
+    timestamp: ballPayload.timestamp || new Date(),
+  });
+
+  return ball;
+}
+
+/**
+ * Advances a match by one simulated delivery, persists the ball atomically,
+ * recalculates match score via the shared scoring engine, and rotates players/innings.
+ */
+async function generateAndPersistNextBall(matchId, outcomeGenerator) {
+  const match = await Match.findOne({ matchId });
+  if (!match) {
+    const error = new Error(`Match "${matchId}" not found.`);
+    error.statusCode = 404;
+    throw error;
+  }
+
+  let currentInnings = match.currentInnings;
+  let battingTeamName = match.battingTeam;
+  let bowlingTeamName = match.bowlingTeam;
+  let currentBatsman = match.currentBatsman;
+  let nonStriker = match.nonStriker;
+  let currentBowler = match.currentBowler;
+
+  let scoreBefore = await calculateCurrentScoreFromDB(matchId, currentInnings);
+
+  // If the current innings already ended (10 wickets), transition to the next innings
+  // so the demo simulator continues indefinitely with realistic wickets and rotating teams.
+  if (scoreBefore.wickets >= WICKETS_PER_INNINGS) {
+    currentInnings += 1;
+    const nextBattingTeam = getOpposingTeam(match, battingTeamName);
+    const nextBowlingTeam = getTeamByName(match, battingTeamName);
+    battingTeamName = nextBattingTeam.name;
+    bowlingTeamName = nextBowlingTeam.name;
+    currentBatsman = nextBattingTeam.players[0] || "Opener 1";
+    nonStriker = nextBattingTeam.players[1] || "Opener 2";
+    currentBowler = pickNextBowler(nextBowlingTeam, "", 0);
+    scoreBefore = await calculateCurrentScoreFromDB(matchId, currentInnings);
+  }
+
+  const { over, ball: ballNumber } = calculateOverAndBall(
+    scoreBefore.legalBalls,
+  );
+
+  const rawOutcome = outcomeGenerator({
+    matchId,
+    innings: currentInnings,
+    over,
+    ball: ballNumber,
+    score: scoreBefore,
+    battingTeam: battingTeamName,
+    bowlingTeam: bowlingTeamName,
+    batter: currentBatsman,
+    bowler: currentBowler,
+  });
+
+  const persistedBall = await createBallWithNextSeq(matchId, {
+    innings: currentInnings,
+    over,
+    ball: ballNumber,
+    batter: currentBatsman,
+    bowler: currentBowler,
+    ...rawOutcome,
+  });
+
+  const updatedScore = applyBallToScore(scoreBefore, persistedBall);
+  const battingTeam = getTeamByName(match, battingTeamName);
+  const bowlingTeam = getTeamByName(match, bowlingTeamName);
+
+  // Rotate strike / incoming batter / bowler based on cricket rules.
+  if (persistedBall.wicket && updatedScore.wickets < WICKETS_PER_INNINGS) {
+    currentBatsman = pickNextBatter(
+      battingTeam,
+      updatedScore.wickets,
+      nonStriker,
+    );
+  } else if (persistedBall.runs % 2 === 1 && nonStriker) {
+    const prevStriker = currentBatsman;
+    currentBatsman = nonStriker;
+    nonStriker = prevStriker;
+  }
+
+  // Over completed (only triggered by a legal delivery making legalBalls % 6 === 0).
+  if (
+    persistedBall.legalDelivery &&
+    updatedScore.legalBalls > 0 &&
+    updatedScore.legalBalls % 6 === 0
+  ) {
+    if (nonStriker) {
+      const prevStriker = currentBatsman;
+      currentBatsman = nonStriker;
+      nonStriker = prevStriker;
+    }
+    const nextOverIndex = Math.floor(updatedScore.legalBalls / 6);
+    currentBowler = pickNextBowler(bowlingTeam, currentBowler, nextOverIndex);
+  }
+
+  // Persist recalculated score snapshot on Match document.
+  const updatedMatch = await Match.findOneAndUpdate(
+    { matchId },
+    {
+      $set: {
+        status: "live",
+        currentInnings,
+        score: updatedScore.runs,
+        wickets: updatedScore.wickets,
+        legalBalls: updatedScore.legalBalls,
+        currentOver: updatedScore.over,
+        currentRunRate: updatedScore.runRate,
+        extras: updatedScore.extras,
+        battingTeam: battingTeamName,
+        bowlingTeam: bowlingTeamName,
+        currentBatsman,
+        nonStriker,
+        currentBowler,
+        lastSeq: persistedBall.seq,
+      },
+    },
+    { returnDocument: "after" },
+  ).lean();
+
+  return {
+    ball: formatBallDTO(persistedBall),
+    match: formatMatchDTO(updatedMatch, updatedScore),
+  };
+}
+
+module.exports = {
+  DEMO_MATCH_ID,
+  DEMO_MATCH_TEMPLATE,
+  WICKETS_PER_INNINGS,
+  createBallWithNextSeq,
+  ensureDemoMatch,
+  formatBallDTO,
+  formatMatchDTO,
+  generateAndPersistNextBall,
+  getBallsByMatch,
+  getMatchWithScore,
+  listMatchesWithScores,
+};

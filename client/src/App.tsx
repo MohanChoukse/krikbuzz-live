@@ -1,0 +1,35 @@
+import { Navigate, Route, Routes } from 'react-router-dom'
+import './App.css'
+import { useAuth } from './auth/useAuth'
+import { GuestRoute, ProtectedRoute } from './components/ProtectedRoute'
+import { DashboardPage } from './pages/DashboardPage'
+import { LoginPage } from './pages/LoginPage'
+import { MatchCentrePage } from './pages/MatchCentrePage'
+import { SignupPage } from './pages/SignupPage'
+
+function HomeRedirect() {
+  const { user, isLoading } = useAuth()
+
+  if (isLoading) {
+    return <div className="screen-loading">Checking your session...</div>
+  }
+
+  return <Navigate to={user ? '/dashboard' : '/login'} replace />
+}
+
+export default function App() {
+  return (
+    <Routes>
+      <Route element={<GuestRoute />}>
+        <Route path="/login" element={<LoginPage />} />
+        <Route path="/signup" element={<SignupPage />} />
+      </Route>
+      <Route element={<ProtectedRoute />}>
+        <Route path="/dashboard" element={<DashboardPage />} />
+      </Route>
+      <Route path="/matches/:matchId" element={<MatchCentrePage />} />
+      <Route path="/" element={<HomeRedirect />} />
+      <Route path="*" element={<HomeRedirect />} />
+    </Routes>
+  )
+}
