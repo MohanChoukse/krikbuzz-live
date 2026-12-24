@@ -17,6 +17,8 @@ Create `server/.env` with the backend settings:
 - `CLIENT_URL` (defaults to `http://localhost:5173`)
 - `MONGODB_URI`
 - `JWT_SECRET` (strong private secret, at least 32 characters)
+- `GEMINI_API_KEY` (used server-side for AI chat moderation)
+- `GEMINI_MODEL` (optional, defaults to `gemini-3.5-flash-lite`)
 
 Keep actual credentials in `.env`; environment files are ignored by Git.
 
@@ -59,6 +61,13 @@ Open the Vite URL (normally `http://localhost:5173`). Sign up or log in, then vi
 - `GET /api/matches/:id`
 - `GET /api/matches/:id/balls?since=0&limit=50`
 - `POST /api/matches/:id/simulate` (JWT + admin role required)
+
+**Fan Chat, Predictions & Leaderboard**
+- `GET /api/matches/:id/chat?limit=50`
+- `POST /api/matches/:id/chat` (JWT + fan role, 5 messages / 10s rate limit, AI moderation)
+- `POST /api/matches/:id/predictions` (JWT + fan role, 0-based `over`, locked once over starts)
+- `GET /api/matches/:id/predictions/me` (JWT required)
+- `GET /api/matches/:id/leaderboard?limit=50`
 
 **WebSocket (`ws`)**
 - `ws://localhost:5000/ws?matchId=demo&since=0`

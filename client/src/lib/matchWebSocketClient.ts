@@ -1,4 +1,5 @@
 import type {
+  AuxiliaryWebSocketEvent,
   BallRecord,
   BallWebSocketEvent,
   ConnectionStatus,
@@ -237,6 +238,73 @@ export function parseBallEventMessage(
   return event
 }
 
+export function parseAuxiliaryEventMessage(
+  rawData: unknown,
+  expectedMatchId: string,
+): AuxiliaryWebSocketEvent | null {
+  if (typeof rawData !== 'string') {
+    return null
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawData)
+  } catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    return null
+  }
+  const msg = parsed as Record<string, unknown>
+  if (msg.matchId !== expectedMatchId) {
+    return null
+  }
+
+  if (msg.type === 'chat_message' && msg.message && typeof msg.message === 'object') {
+    const m = msg.message as Record<string, unknown>
+    if (
+      typeof m.username === 'string' &&
+      typeof m.message === 'string' &&
+      typeof m.createdAt === 'string'
+    ) {
+      return {
+        type: 'chat_message',
+        matchId: expectedMatchId,
+        message: {
+          id: typeof m.id === 'string' ? m.id : undefined,
+          matchId: expectedMatchId,
+          userId: typeof m.userId === 'string' ? m.userId : undefined,
+          username: m.username,
+          message: m.message,
+          createdAt: m.createdAt,
+        },
+      }
+    }
+  }
+
+  if (
+    msg.type === 'leaderboard_updated' &&
+    isPositiveInt(msg.innings) &&
+    isNonNegativeInt(msg.over)
+  ) {
+    return {
+      type: 'leaderboard_updated',
+      matchId: expectedMatchId,
+      innings: msg.innings,
+      over: msg.over,
+      scoredCount: typeof msg.scoredCount === 'number' ? msg.scoredCount : undefined,
+      totalRuns: typeof msg.totalRuns === 'number' ? msg.totalRuns : undefined,
+      actualBucket:
+        msg.actualBucket === '0-5' ||
+        msg.actualBucket === '6-10' ||
+        msg.actualBucket === '11+'
+          ? msg.actualBucket
+          : null,
+    }
+  }
+
+  return null
+}
+
 export interface MatchWebSocketControllerOptions {
   matchId: string
   initialSeq: number
@@ -249,6 +317,7 @@ export interface MatchWebSocketControllerOptions {
   clearTimer?: (id: ReturnType<typeof setTimeout>) => void
   onStatusChange?: (status: ConnectionStatus, reconnectAttempt: number) => void
   onBallEvent?: (event: BallWebSocketEvent) => void
+  onAuxiliaryEvent?: (event: AuxiliaryWebSocketEvent) => void
   onGapDetected?: (info: { fromSeq: number; receivedSeq: number }) => void
   recoverMissingBalls?: (fromSeq: number) => Promise<BallRecord[]>
 }
@@ -270,6 +339,7 @@ export class MatchWebSocketController {
     reconnectAttempt: number,
   ) => void
   private readonly onBallEvent?: (event: BallWebSocketEvent) => void
+  private readonly onAuxiliaryEvent?: (event: AuxiliaryWebSocketEvent) => void
   private readonly onGapDetected?: (info: {
     fromSeq: number
     receivedSeq: number
@@ -304,6 +374,7 @@ export class MatchWebSocketController {
     this.clearTimer = options.clearTimer ?? ((id) => globalThis.clearTimeout(id))
     this.onStatusChange = options.onStatusChange
     this.onBallEvent = options.onBallEvent
+    this.onAuxiliaryEvent = options.onAuxiliaryEvent
     this.onGapDetected = options.onGapDetected
     this.recoverMissingBalls = options.recoverMissingBalls
   }
@@ -401,10 +472,17 @@ export class MatchWebSocketController {
     ws.onmessage = (messageEvent) => {
       if (this.disposed || this.socket !== ws) return
       const parsed = parseBallEventMessage(messageEvent.data, this.matchId)
-      if (!parsed) {
+      if (parsed) {
+        this.handleIncomingBall(parsed)
         return
       }
-      this.handleIncomingBall(parsed)
+      const auxiliary = parseAuxiliaryEventMessage(
+        messageEvent.data,
+        this.matchId,
+      )
+      if (auxiliary) {
+        this.onAuxiliaryEvent?.(auxiliary)
+      }
     }
 
     ws.onerror = () => {

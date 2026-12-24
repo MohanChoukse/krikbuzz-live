@@ -143,6 +143,13 @@ async function simulateMatch(req, res) {
   }
 
   if (action === "start") {
+    if (existingMatch.status === "completed") {
+      return res.status(409).json({
+        success: false,
+        code: "MATCH_COMPLETED",
+        message: existingMatch.result || "Match is already completed.",
+      });
+    }
     const simulator = simulatorService.start(id);
     return res.json({
       success: true,
@@ -171,14 +178,33 @@ async function simulateMatch(req, res) {
     });
   }
 
-  const { ball, match } = await simulatorService.step(id);
-  return res.json({
-    success: true,
-    action,
-    ball,
-    match,
-    simulator: simulatorService.getStatus(id),
-  });
+  if (existingMatch.status === "completed") {
+    return res.status(409).json({
+      success: false,
+      code: "MATCH_COMPLETED",
+      message: existingMatch.result || "Match is already completed.",
+    });
+  }
+
+  try {
+    const { ball, match } = await simulatorService.step(id);
+    return res.json({
+      success: true,
+      action,
+      ball,
+      match,
+      simulator: simulatorService.getStatus(id),
+    });
+  } catch (error) {
+    if (error && error.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        ...(error.code ? { code: error.code } : {}),
+        message: error.message,
+      });
+    }
+    throw error;
+  }
 }
 
 module.exports = {

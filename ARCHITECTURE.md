@@ -181,13 +181,48 @@ ws.onclose = (event) => console.log('Closed:', event.code, event.reason)
 
 ### Automated Tests
 
-- Backend (auth, scoring, match APIs, WebSocket validation, live broadcast, isolation, heartbeat, backpressure, shutdown, and deterministic replay race-condition tests):
+- Backend (auth, scoring, match APIs, WebSocket validation, live broadcast, isolation, heartbeat, backpressure, shutdown, deterministic replay race-condition tests, chat, rate limiting, mocked AI moderation, predictions, scoring, and leaderboard):
   ```powershell
   cd server
   npm test
   ```
-- Frontend WebSocket controller unit tests (URL builder, HTTPS `wss://` upgrade, payload validation, dedupe, gap recovery, backoff, dispose):
+- Frontend WebSocket controller unit tests (URL builder, HTTPS `wss://` upgrade, payload validation, dedupe, gap recovery, backoff, dispose, auxiliary events):
   ```powershell
   cd client
   node --test test/matchWebSocketClient.test.ts
   ```
+
+---
+
+## Fan Chat, Rate Limiting, AI Moderation, Predictions & Leaderboard
+
+### New MongoDB Models
+
+- **`ChatMessage`**: `{ matchId, userId, username, message (1..500 trimmed), createdAt }` with index `{ matchId: 1, createdAt: -1 }`.
+- **`Prediction`**: `{ matchId, userId, username, innings, over (0-based matching Ball.over), bucket ("0-5" | "6-10" | "11+"), scored, actualRuns, actualBucket, pointsAwarded (0 | 3 | 10), isExact, scoredAt, timestamps }`. Unique compound index `{ matchId: 1, userId: 1, innings: 1, over: 1 }` prevents duplicate predictions even under concurrent submissions.
+
+### Chat Flow, Rate Limiting & AI Moderation
+
+1. `POST /api/matches/:id/chat` enforces `requireSameOrigin` → `authenticateToken` → `requireRole("fan")` → `chatRateLimiter` (5 messages per 10s per `req.user.id`, HTTP `429` with `Retry-After`) → message validation (`400`) → match existence (`404`) → Gemini AI moderation (`moderationService.js`) → MongoDB save (`201`) → `chat_message` broadcast on the existing `/ws` socket.
+2. **Moderation behavior:** Reuses `GEMINI_API_KEY` server-side via native `fetch` with a `5s` timeout. Blocked content returns HTTP `422` and is never saved. Provider errors/timeouts/missing keys fail closed safely with HTTP `503` without crashing the backend or persisting unmoderated messages.
+3. **In-memory rate limiter limitation:** `ChatRateLimiter` tracks sliding windows in process memory. For multiple backend instances behind a load balancer, replace its `Map` with a shared Redis store (e.g., sorted-set sliding window or Lua script keyed by `chat_rl:<userId>`).
+
+### Next-Over Predictions & Scoring
+
+- **Over numbering:** Strictly **0-based** across backend APIs, MongoDB `Prediction`, `Ball.over`, and frontend payloads (`over: 0` = first over `0.1–0.6`, displayed in the UI as `Over 1 (0.0–1.0)`).
+- **Locking:** Server rejects predictions when `innings < match.currentInnings`, `over < completedOvers`, or **any** `Ball` document exists for `{ matchId, innings, over }` (including a wide or no-ball).
+- **Scoring trigger:** On the 6th legal delivery of an over (`ball.legalDelivery && ball.ball === 6`), `server.js` invokes `scoreCompletedOver(matchId, innings, over)` and broadcasts `leaderboard_updated` over the existing `/ws` socket.
+- **Rules:** Delegates to `scoringService.calculateInningsScore()` so total runs include extras and incomplete overs with wides/no-balls are never scored. Exact bucket = **10 pts**, adjacent bucket (`0-5`↔`6-10`, `6-10`↔`11+`) = **3 pts**, non-adjacent (`0-5`↔`11+`) = **0 pts**.
+- **Idempotency:** Each prediction is updated with filter `{ _id, scored: false }`, guaranteeing points are never awarded twice.
+
+### Leaderboard Calculation
+
+`GET /api/matches/:id/leaderboard` aggregates persisted `Prediction` documents scoped strictly to `matchId`:
+- Groups by `userId`, sums `totalPoints`, counts `correctPredictions` (`isExact === true`) and `totalPredictions`.
+- Ranks descending by `totalPoints`, breaking ties by `correctPredictions` desc → `totalPredictions` asc → `username` asc.
+- Projects only `{ rank, userId, username, totalPoints, correctPredictions, totalPredictions }` — never emails, password hashes, JWTs, or roles.
+
+### Required Environment Variables
+
+- `GEMINI_API_KEY`: Server-side API key used by `moderationService.js`. Never exposed to the client.
+- `GEMINI_MODEL`: Optional override (default `gemini-3.5-flash-lite`).

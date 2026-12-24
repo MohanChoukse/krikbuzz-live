@@ -5,6 +5,7 @@ const {
   syncSequenceFloor,
 } = require("../models/SequenceCounter");
 const {
+  BALLS_PER_OVER,
   applyBallToScore,
   calculateInningsScore,
   calculateOverAndBall,
@@ -14,6 +15,10 @@ const {
 
 const DEMO_MATCH_ID = "demo";
 const WICKETS_PER_INNINGS = 10;
+const MAX_INNINGS = 2;
+const MAX_OVERS_PER_INNINGS = 20;
+const LEGACY_COMPLETED_RESULT =
+  "Legacy demo match exceeded the 2-innings T20 limit and was completed safely without deleting historical data.";
 
 const DEMO_MATCH_TEMPLATE = {
   matchId: DEMO_MATCH_ID,
@@ -57,7 +62,12 @@ const DEMO_MATCH_TEMPLATE = {
     },
   },
   status: "live",
+  maxInnings: MAX_INNINGS,
+  maxOvers: MAX_OVERS_PER_INNINGS,
   currentInnings: 1,
+  firstInningsScore: null,
+  target: null,
+  result: null,
   score: 0,
   wickets: 0,
   legalBalls: 0,
@@ -152,7 +162,12 @@ function formatMatchDTO(match, calculatedScore) {
       },
     },
     status: match.status,
+    maxInnings: match.maxInnings ?? MAX_INNINGS,
+    maxOvers: match.maxOvers ?? MAX_OVERS_PER_INNINGS,
     currentInnings: match.currentInnings,
+    firstInningsScore: match.firstInningsScore ?? null,
+    target: match.target ?? null,
+    result: match.result ?? null,
     score: calculatedScore.runs,
     batRuns: calculatedScore.batRuns,
     wickets: calculatedScore.wickets,
@@ -180,9 +195,53 @@ async function getLatestPersistedSeq(matchId) {
   return latestBall ? latestBall.seq : 0;
 }
 
+function getMaxLegalBalls(match) {
+  const maxOvers = match.maxOvers ?? MAX_OVERS_PER_INNINGS;
+  return maxOvers * BALLS_PER_OVER;
+}
+
+function isInningsFinished(score, match, innings, target) {
+  const maxLegalBalls = getMaxLegalBalls(match);
+  if (score.wickets >= WICKETS_PER_INNINGS) {
+    return true;
+  }
+  if (score.legalBalls >= maxLegalBalls) {
+    return true;
+  }
+  if (innings === 2 && target !== null && target !== undefined && score.runs >= target) {
+    return true;
+  }
+  return false;
+}
+
+function computeMatchResult({ battingTeamName, bowlingTeamName, innings2Score, target }) {
+  if (target === null || target === undefined) {
+    return "Match completed.";
+  }
+  const firstInningsRuns = target - 1;
+  if (innings2Score.runs >= target) {
+    const wicketsRemaining = Math.max(0, WICKETS_PER_INNINGS - innings2Score.wickets);
+    return `${battingTeamName} won by ${wicketsRemaining} ${wicketsRemaining === 1 ? "wicket" : "wickets"}.`;
+  }
+  if (innings2Score.runs === firstInningsRuns) {
+    return "Match tied.";
+  }
+  const runMargin = firstInningsRuns - innings2Score.runs;
+  return `${bowlingTeamName} won by ${runMargin} ${runMargin === 1 ? "run" : "runs"}.`;
+}
+
+function createMatchCompletedError(message = "Match is already completed.") {
+  const error = new Error(message);
+  error.statusCode = 409;
+  error.code = "MATCH_COMPLETED";
+  return error;
+}
+
 /**
  * Idempotently creates the persistent demo match if missing and ensures the
  * atomic sequence counter is never behind any persisted ball.
+ * Never deletes historical balls, predictions, or chat messages.
+ * If an existing demo match exceeded the 2-innings T20 limit, marks it completed safely.
  */
 async function ensureDemoMatch() {
   let match;
@@ -204,24 +263,31 @@ async function ensureDemoMatch() {
   const floorSeq = Math.max(maxBallSeq, match.lastSeq || 0);
   await syncSequenceFloor(DEMO_MATCH_ID, floorSeq);
 
+  const updates = {};
+  const maxInnings = match.maxInnings ?? MAX_INNINGS;
+  if (match.currentInnings > maxInnings && match.status !== "completed") {
+    updates.status = "completed";
+    updates.result = match.result || LEGACY_COMPLETED_RESULT;
+  }
+
   if (floorSeq > (match.lastSeq || 0)) {
     const score = await calculateCurrentScoreFromDB(
       DEMO_MATCH_ID,
       match.currentInnings,
     );
+    updates.score = score.runs;
+    updates.wickets = score.wickets;
+    updates.legalBalls = score.legalBalls;
+    updates.currentOver = score.over;
+    updates.currentRunRate = score.runRate;
+    updates.extras = score.extras;
+    updates.lastSeq = floorSeq;
+  }
+
+  if (Object.keys(updates).length > 0) {
     match = await Match.findOneAndUpdate(
       { matchId: DEMO_MATCH_ID },
-      {
-        $set: {
-          score: score.runs,
-          wickets: score.wickets,
-          legalBalls: score.legalBalls,
-          currentOver: score.over,
-          currentRunRate: score.runRate,
-          extras: score.extras,
-          lastSeq: floorSeq,
-        },
-      },
+      { $set: updates },
       { returnDocument: "after" },
     );
   }
@@ -317,7 +383,8 @@ async function createBallWithNextSeq(matchId, ballPayload) {
 
 /**
  * Advances a match by one simulated delivery, persists the ball atomically,
- * recalculates match score via the shared scoring engine, and rotates players/innings.
+ * recalculates match score via the shared scoring engine, enforces T20 2-innings rules
+ * (10 wickets, 20 overs, or target chased in innings 2), and marks the match completed.
  */
 async function generateAndPersistNextBall(matchId, outcomeGenerator) {
   const match = await Match.findOne({ matchId });
@@ -327,19 +394,57 @@ async function generateAndPersistNextBall(matchId, outcomeGenerator) {
     throw error;
   }
 
+  const maxInnings = match.maxInnings ?? MAX_INNINGS;
+
+  if (match.status === "completed") {
+    throw createMatchCompletedError();
+  }
+
+  // Safety guard against legacy matches already past maxInnings (never delete history).
+  if (match.currentInnings > maxInnings) {
+    await Match.updateOne(
+      { matchId },
+      {
+        $set: {
+          status: "completed",
+          result: match.result || LEGACY_COMPLETED_RESULT,
+        },
+      },
+    );
+    throw createMatchCompletedError(LEGACY_COMPLETED_RESULT);
+  }
+
   let currentInnings = match.currentInnings;
   let battingTeamName = match.battingTeam;
   let bowlingTeamName = match.bowlingTeam;
   let currentBatsman = match.currentBatsman;
   let nonStriker = match.nonStriker;
   let currentBowler = match.currentBowler;
+  let firstInningsScore = match.firstInningsScore ?? null;
+  let target = match.target ?? null;
 
   let scoreBefore = await calculateCurrentScoreFromDB(matchId, currentInnings);
 
-  // If the current innings already ended (10 wickets), transition to the next innings
-  // so the demo simulator continues indefinitely with realistic wickets and rotating teams.
-  if (scoreBefore.wickets >= WICKETS_PER_INNINGS) {
-    currentInnings += 1;
+  // Check if current innings was already finished before this delivery.
+  if (isInningsFinished(scoreBefore, match, currentInnings, target)) {
+    if (currentInnings >= maxInnings) {
+      const resultText = computeMatchResult({
+        battingTeamName,
+        bowlingTeamName,
+        innings2Score: scoreBefore,
+        target,
+      });
+      await Match.updateOne(
+        { matchId },
+        { $set: { status: "completed", result: resultText } },
+      );
+      throw createMatchCompletedError(resultText);
+    }
+
+    // Transition from innings 1 -> innings 2 and set the chase target.
+    firstInningsScore = scoreBefore.runs;
+    target = firstInningsScore + 1;
+    currentInnings = 2;
     const nextBattingTeam = getOpposingTeam(match, battingTeamName);
     const nextBowlingTeam = getTeamByName(match, battingTeamName);
     battingTeamName = nextBattingTeam.name;
@@ -364,6 +469,7 @@ async function generateAndPersistNextBall(matchId, outcomeGenerator) {
     bowlingTeam: bowlingTeamName,
     batter: currentBatsman,
     bowler: currentBowler,
+    target,
   });
 
   const persistedBall = await createBallWithNextSeq(matchId, {
@@ -396,15 +502,33 @@ async function generateAndPersistNextBall(matchId, outcomeGenerator) {
   if (
     persistedBall.legalDelivery &&
     updatedScore.legalBalls > 0 &&
-    updatedScore.legalBalls % 6 === 0
+    updatedScore.legalBalls % BALLS_PER_OVER === 0
   ) {
     if (nonStriker) {
       const prevStriker = currentBatsman;
       currentBatsman = nonStriker;
       nonStriker = prevStriker;
     }
-    const nextOverIndex = Math.floor(updatedScore.legalBalls / 6);
+    const nextOverIndex = Math.floor(updatedScore.legalBalls / BALLS_PER_OVER);
     currentBowler = pickNextBowler(bowlingTeam, currentBowler, nextOverIndex);
+  }
+
+  // Evaluate whether THIS delivery just ended innings 1 (set target) or innings 2 (match completed).
+  let nextStatus = "live";
+  let resultText = null;
+  if (isInningsFinished(updatedScore, match, currentInnings, target)) {
+    if (currentInnings === 1) {
+      firstInningsScore = updatedScore.runs;
+      target = firstInningsScore + 1;
+    } else if (currentInnings >= maxInnings) {
+      nextStatus = "completed";
+      resultText = computeMatchResult({
+        battingTeamName,
+        bowlingTeamName,
+        innings2Score: updatedScore,
+        target,
+      });
+    }
   }
 
   // Persist recalculated score snapshot on Match document.
@@ -412,8 +536,11 @@ async function generateAndPersistNextBall(matchId, outcomeGenerator) {
     { matchId },
     {
       $set: {
-        status: "live",
+        status: nextStatus,
         currentInnings,
+        firstInningsScore,
+        target,
+        result: resultText,
         score: updatedScore.runs,
         wickets: updatedScore.wickets,
         legalBalls: updatedScore.legalBalls,
@@ -440,7 +567,10 @@ async function generateAndPersistNextBall(matchId, outcomeGenerator) {
 module.exports = {
   DEMO_MATCH_ID,
   DEMO_MATCH_TEMPLATE,
+  MAX_INNINGS,
+  MAX_OVERS_PER_INNINGS,
   WICKETS_PER_INNINGS,
+  computeMatchResult,
   createBallWithNextSeq,
   ensureDemoMatch,
   formatBallDTO,
@@ -448,5 +578,6 @@ module.exports = {
   generateAndPersistNextBall,
   getBallsByMatch,
   getMatchWithScore,
+  isInningsFinished,
   listMatchesWithScores,
 };

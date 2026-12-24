@@ -3,11 +3,19 @@ import { useParams } from 'react-router-dom'
 import { useAuth } from '../auth/useAuth'
 import { BallCommentary } from '../components/match/BallCommentary'
 import { CurrentPlayers } from '../components/match/CurrentPlayers'
+import { FanChat } from '../components/match/FanChat'
+import { LeaderboardCard } from '../components/match/LeaderboardCard'
 import { LiveScoreboard } from '../components/match/LiveScoreboard'
 import { MatchHeader } from '../components/match/MatchHeader'
+import { OverPredictionCard } from '../components/match/OverPredictionCard'
 import { RecentBalls } from '../components/match/RecentBalls'
 import { useMatchWebSocket } from '../hooks/useMatchWebSocket'
 import { ApiError } from '../lib/api'
+import {
+  fetchChatMessages,
+  fetchLeaderboard,
+  fetchMyPredictions,
+} from '../lib/communityApi'
 import {
   fetchMatch,
   fetchMatchBalls,
@@ -15,9 +23,13 @@ import {
 } from '../lib/matchesApi'
 import '../styles/matchCentre.css'
 import type {
+  AuxiliaryWebSocketEvent,
   BallRecord,
   BallWebSocketEvent,
+  ChatMessageRecord,
+  LeaderboardEntry,
   MatchDetails,
+  PredictionRecord,
 } from '../types/match'
 
 const INITIAL_BALL_LIMIT = 200
@@ -66,9 +78,85 @@ export function MatchCentrePage() {
   const [isNotFound, setIsNotFound] = useState(false)
   const [wsInitialSeq, setWsInitialSeq] = useState<number | null>(null)
 
+  const [chatMessages, setChatMessages] = useState<ChatMessageRecord[]>([])
+  const [isChatLoading, setIsChatLoading] = useState(true)
+  const [chatError, setChatError] = useState<string | null>(null)
+
+  const [myPredictions, setMyPredictions] = useState<PredictionRecord[]>([])
+  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([])
+  const [isLeaderboardLoading, setIsLeaderboardLoading] = useState(true)
+  const [leaderboardError, setLeaderboardError] = useState<string | null>(null)
+
   const activeMatchIdRef = useRef(matchId)
   const lastSeqRef = useRef(0)
   const matchRefreshTimerRef = useRef<number | null>(null)
+
+  const appendChatMessage = useCallback((incoming: ChatMessageRecord) => {
+    setChatMessages((prev) => {
+      if (incoming.id && prev.some((m) => m.id === incoming.id)) {
+        return prev
+      }
+      const next = [...prev, incoming]
+      return next.length > 100 ? next.slice(next.length - 100) : next
+    })
+  }, [])
+
+  const loadChat = useCallback(async (targetMatchId: string) => {
+    setIsChatLoading(true)
+    setChatError(null)
+    try {
+      const response = await fetchChatMessages(targetMatchId, 50)
+      if (activeMatchIdRef.current !== targetMatchId) return
+      setChatMessages(response.messages)
+    } catch (caught) {
+      if (activeMatchIdRef.current !== targetMatchId) return
+      setChatError(
+        caught instanceof Error ? caught.message : 'Unable to load chat.',
+      )
+    } finally {
+      if (activeMatchIdRef.current === targetMatchId) {
+        setIsChatLoading(false)
+      }
+    }
+  }, [])
+
+  const loadLeaderboard = useCallback(async (targetMatchId: string) => {
+    setIsLeaderboardLoading(true)
+    setLeaderboardError(null)
+    try {
+      const response = await fetchLeaderboard(targetMatchId, 50)
+      if (activeMatchIdRef.current !== targetMatchId) return
+      setLeaderboard(response.leaderboard)
+    } catch (caught) {
+      if (activeMatchIdRef.current !== targetMatchId) return
+      setLeaderboardError(
+        caught instanceof Error
+          ? caught.message
+          : 'Unable to load leaderboard.',
+      )
+    } finally {
+      if (activeMatchIdRef.current === targetMatchId) {
+        setIsLeaderboardLoading(false)
+      }
+    }
+  }, [])
+
+  const loadMyPredictions = useCallback(
+    async (targetMatchId: string) => {
+      if (!user) {
+        setMyPredictions([])
+        return
+      }
+      try {
+        const response = await fetchMyPredictions(targetMatchId)
+        if (activeMatchIdRef.current !== targetMatchId) return
+        setMyPredictions(response.predictions)
+      } catch {
+        // Non-blocking: UI still works and backend enforces duplicates/locking.
+      }
+    },
+    [user],
+  )
 
   const scheduleMatchSummaryRefresh = useCallback((targetMatchId: string) => {
     if (matchRefreshTimerRef.current !== null) {
@@ -216,7 +304,21 @@ export function MatchCentrePage() {
           return {
             ...prev,
             status: matchSnapshot.status,
+            maxInnings: matchSnapshot.maxInnings ?? prev.maxInnings,
+            maxOvers: matchSnapshot.maxOvers ?? prev.maxOvers,
             currentInnings: matchSnapshot.currentInnings,
+            firstInningsScore:
+              matchSnapshot.firstInningsScore !== undefined
+                ? matchSnapshot.firstInningsScore
+                : prev.firstInningsScore,
+            target:
+              matchSnapshot.target !== undefined
+                ? matchSnapshot.target
+                : prev.target,
+            result:
+              matchSnapshot.result !== undefined
+                ? matchSnapshot.result
+                : prev.result,
             score: matchSnapshot.score,
             batRuns: matchSnapshot.batRuns,
             wickets: matchSnapshot.wickets,
@@ -258,12 +360,30 @@ export function MatchCentrePage() {
     [scheduleMatchSummaryRefresh],
   )
 
+  const handleAuxiliaryEvent = useCallback(
+    (event: AuxiliaryWebSocketEvent) => {
+      if (activeMatchIdRef.current !== event.matchId) {
+        return
+      }
+      if (event.type === 'chat_message') {
+        appendChatMessage(event.message)
+      } else if (event.type === 'leaderboard_updated') {
+        void loadLeaderboard(event.matchId)
+        if (user) {
+          void loadMyPredictions(event.matchId)
+        }
+      }
+    },
+    [appendChatMessage, loadLeaderboard, loadMyPredictions, user],
+  )
+
   const { connectionStatus, reconnectAttempt, reconnectNow, syncProcessedSeq } =
     useMatchWebSocket({
       matchId,
       initialSeq: wsInitialSeq ?? 0,
       enabled: wsInitialSeq !== null && Boolean(match) && !isNotFound,
       onBallEvent: handleBallEvent,
+      onAuxiliaryEvent: handleAuxiliaryEvent,
       recoverMissingBalls,
     })
 
@@ -280,7 +400,11 @@ export function MatchCentrePage() {
     let cancelled = false
     const run = async () => {
       if (cancelled) return
-      await initialLoadRef.current({ initial: true })
+      await Promise.all([
+        initialLoadRef.current({ initial: true }),
+        loadChat(matchId),
+        loadLeaderboard(matchId),
+      ])
     }
     void run()
 
@@ -291,7 +415,26 @@ export function MatchCentrePage() {
         matchRefreshTimerRef.current = null
       }
     }
-  }, [matchId])
+  }, [loadChat, loadLeaderboard, matchId])
+
+  useEffect(() => {
+    if (!user) {
+      return
+    }
+    let cancelled = false
+    void fetchMyPredictions(matchId)
+      .then((response) => {
+        if (!cancelled && activeMatchIdRef.current === matchId) {
+          setMyPredictions(response.predictions)
+        }
+      })
+      .catch(() => {
+        // Non-blocking: backend enforces duplicate & locking rules.
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [matchId, user])
 
   async function handleRefresh() {
     if (!match) {
@@ -368,6 +511,54 @@ export function MatchCentrePage() {
             <LiveScoreboard match={match} />
             <CurrentPlayers match={match} />
             <RecentBalls balls={balls} />
+
+            <div className="community-grid">
+              <FanChat
+                isAuthenticated={Boolean(user)}
+                isLoading={isChatLoading}
+                loadError={chatError}
+                matchId={match.matchId}
+                messages={chatMessages}
+                onMessageSent={appendChatMessage}
+                onRetry={() => {
+                  void loadChat(match.matchId)
+                }}
+                userRole={user?.role}
+              />
+
+              <div className="community-stack">
+                <OverPredictionCard
+                  balls={balls}
+                  isAuthenticated={Boolean(user)}
+                  match={match}
+                  myPredictions={user ? myPredictions : []}
+                  onPredictionSubmitted={(prediction) => {
+                    setMyPredictions((prev) => [
+                      prediction,
+                      ...prev.filter(
+                        (p) =>
+                          !(
+                            p.innings === prediction.innings &&
+                            p.over === prediction.over
+                          ),
+                      ),
+                    ])
+                  }}
+                  userRole={user?.role}
+                />
+
+                <LeaderboardCard
+                  currentUserId={user?.id}
+                  entries={leaderboard}
+                  error={leaderboardError}
+                  isLoading={isLeaderboardLoading}
+                  onRetry={() => {
+                    void loadLeaderboard(match.matchId)
+                  }}
+                />
+              </div>
+            </div>
+
             <BallCommentary balls={balls} />
           </>
         ) : (

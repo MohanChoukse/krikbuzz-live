@@ -24,9 +24,20 @@ export function LiveScoreboard({ match }: LiveScoreboardProps) {
           <span className="scoreboard-batting-name">{match.battingTeam}</span>
         </div>
         <span className="scoreboard-innings-tag">
-          Innings {match.currentInnings} &middot; vs {match.bowlingTeam}
+          {match.status === 'completed'
+            ? 'Match Completed'
+            : `Innings ${match.currentInnings} · vs ${match.bowlingTeam}`}
+          {match.currentInnings === 2 && match.target
+            ? ` · Target ${match.target}`
+            : ''}
         </span>
       </div>
+
+      {match.status === 'completed' && match.result && (
+        <p className="scoreboard-result-banner" role="status">
+          {match.result}
+        </p>
+      )}
 
       <div className="scoreboard-main-row">
         <div

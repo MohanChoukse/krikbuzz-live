@@ -5,6 +5,7 @@ import {
   RECONNECT_BACKOFF_DELAYS_MS,
   buildWebSocketUrl,
   getReconnectDelayMs,
+  parseAuxiliaryEventMessage,
   parseBallEventMessage,
 } from '../src/lib/matchWebSocketClient.ts'
 
@@ -266,4 +267,43 @@ test('reconnects with latest seq, exponential backoff, single loop, and stops af
   controller.dispose()
   assert.equal(timers.scheduled.size, 0)
   assert.equal(controller.getStatus(), 'disconnected')
+})
+
+test('parseAuxiliaryEventMessage validates chat_message and leaderboard_updated events', () => {
+  const chatEvent = parseAuxiliaryEventMessage(
+    JSON.stringify({
+      type: 'chat_message',
+      matchId: 'demo',
+      message: {
+        id: 'm1',
+        username: 'Mohan',
+        message: 'Go India!',
+        createdAt: '2026-12-23T01:40:00.000Z',
+      },
+    }),
+    'demo',
+  )
+  assert.equal(chatEvent?.type, 'chat_message')
+
+  const lbEvent = parseAuxiliaryEventMessage(
+    JSON.stringify({
+      type: 'leaderboard_updated',
+      matchId: 'demo',
+      innings: 1,
+      over: 4,
+      scoredCount: 2,
+      totalRuns: 8,
+      actualBucket: '6-10',
+    }),
+    'demo',
+  )
+  assert.equal(lbEvent?.type, 'leaderboard_updated')
+
+  assert.equal(
+    parseAuxiliaryEventMessage(
+      JSON.stringify({ type: 'leaderboard_updated', matchId: 'other', innings: 1, over: 4 }),
+      'demo',
+    ),
+    null,
+  )
 })

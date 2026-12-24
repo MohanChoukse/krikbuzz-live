@@ -59,7 +59,14 @@ export function MatchHeader({
   isRefreshing,
   onRefresh,
 }: MatchHeaderProps) {
-  const badge = getConnectionBadgeMeta(connectionStatus, reconnectAttempt)
+  const isCompleted = match?.status === 'completed'
+  const badge = isCompleted
+    ? {
+        label: 'Match Completed',
+        modifier: 'match-status-pill-muted',
+        showPulse: false,
+      }
+    : getConnectionBadgeMeta(connectionStatus, reconnectAttempt)
 
   return (
     <header className="match-topbar">

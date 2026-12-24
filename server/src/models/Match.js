@@ -66,10 +66,35 @@ const matchSchema = new mongoose.Schema(
       enum: ["upcoming", "live", "completed"],
       default: "live",
     },
+    maxInnings: {
+      type: Number,
+      default: 2,
+      min: 1,
+    },
+    maxOvers: {
+      type: Number,
+      default: 20,
+      min: 1,
+    },
     currentInnings: {
       type: Number,
       default: 1,
       min: 1,
+    },
+    firstInningsScore: {
+      type: Number,
+      default: null,
+      min: 0,
+    },
+    target: {
+      type: Number,
+      default: null,
+      min: 1,
+    },
+    result: {
+      type: String,
+      default: null,
+      trim: true,
     },
     score: {
       type: Number,

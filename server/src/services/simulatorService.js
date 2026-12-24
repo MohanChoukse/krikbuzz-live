@@ -139,6 +139,13 @@ class MatchSimulatorService {
       entry.lastError = null;
       entry.lastBallSeq = result.ball.seq;
       entry.lastTickAt = new Date().toISOString();
+      if (result.match?.status === "completed") {
+        entry.running = false;
+        if (entry.timer) {
+          clearTimeout(entry.timer);
+          entry.timer = null;
+        }
+      }
       // Only broadcast after Ball.create and Match update have both succeeded.
       this.notifyBallPersisted(result, entry);
       return result;
@@ -160,9 +167,18 @@ class MatchSimulatorService {
     }
 
     try {
-      await this.executeSerializedStep(matchId, entry);
+      const result = await this.executeSerializedStep(matchId, entry);
+      if (result?.match?.status === "completed") {
+        // Match finished cleanly — stop the simulator loop permanently for this match.
+        this.stop(matchId);
+        return;
+      }
       this.scheduleNextTick(matchId, entry, entry.intervalMs);
     } catch (error) {
+      if (error?.code === "MATCH_COMPLETED") {
+        this.stop(matchId);
+        return;
+      }
       entry.consecutiveErrors += 1;
       entry.lastError = error?.name || "SimulationError";
       const safeMessage =

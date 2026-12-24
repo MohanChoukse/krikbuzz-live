@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { MatchWebSocketController } from '../lib/matchWebSocketClient'
 import type {
+  AuxiliaryWebSocketEvent,
   BallRecord,
   BallWebSocketEvent,
   ConnectionStatus,
@@ -16,6 +17,7 @@ export interface UseMatchWebSocketOptions {
   initialSeq: number
   enabled: boolean
   onBallEvent: (event: BallWebSocketEvent) => void
+  onAuxiliaryEvent?: (event: AuxiliaryWebSocketEvent) => void
   recoverMissingBalls: (fromSeq: number) => Promise<BallRecord[]>
 }
 
@@ -32,6 +34,7 @@ export function useMatchWebSocket({
   initialSeq,
   enabled,
   onBallEvent,
+  onAuxiliaryEvent,
   recoverMissingBalls,
 }: UseMatchWebSocketOptions): UseMatchWebSocketResult {
   const [connectionStatus, setConnectionStatus] =
@@ -41,11 +44,16 @@ export function useMatchWebSocket({
 
   const controllerRef = useRef<MatchWebSocketController | null>(null)
   const onBallEventRef = useRef(onBallEvent)
+  const onAuxiliaryEventRef = useRef(onAuxiliaryEvent)
   const recoverRef = useRef(recoverMissingBalls)
 
   useEffect(() => {
     onBallEventRef.current = onBallEvent
   }, [onBallEvent])
+
+  useEffect(() => {
+    onAuxiliaryEventRef.current = onAuxiliaryEvent
+  }, [onAuxiliaryEvent])
 
   useEffect(() => {
     recoverRef.current = recoverMissingBalls
@@ -68,6 +76,9 @@ export function useMatchWebSocket({
       onBallEvent(event) {
         setLastProcessedSeq((prev) => (event.seq > prev ? event.seq : prev))
         onBallEventRef.current(event)
+      },
+      onAuxiliaryEvent(event) {
+        onAuxiliaryEventRef.current?.(event)
       },
       recoverMissingBalls(fromSeq) {
         return recoverRef.current(fromSeq)

@@ -58,7 +58,12 @@ function formatMatchSnapshot(match) {
   return {
     matchId: match.matchId,
     status: match.status,
+    maxInnings: match.maxInnings ?? 2,
+    maxOvers: match.maxOvers ?? 20,
     currentInnings: match.currentInnings,
+    firstInningsScore: match.firstInningsScore ?? null,
+    target: match.target ?? null,
+    result: match.result ?? null,
     score: match.score,
     batRuns: match.batRuns,
     wickets: match.wickets,
@@ -548,6 +553,39 @@ class MatchWebSocketService {
     } catch (error) {
       this.logger.error(
         `[WebSocket] publishBall failed: ${error?.name || "Error"}`,
+      );
+    }
+  }
+
+  /**
+   * Broadcasts non-ball auxiliary events (e.g., chat_message, leaderboard_updated)
+   * over the existing match WebSocket without affecting ball sequence replay state.
+   */
+  publishEvent(matchId, eventPayload) {
+    try {
+      if (!isValidMatchId(matchId) || !eventPayload || typeof eventPayload !== "object") {
+        return;
+      }
+
+      const set = this.subscribers.get(matchId);
+      if (!set || set.size === 0) {
+        return;
+      }
+
+      const serialized = JSON.stringify(eventPayload);
+      for (const client of Array.from(set)) {
+        if (client.mode === "closed") {
+          this.removeClient(client);
+          continue;
+        }
+        if (client.mode !== "live") {
+          continue;
+        }
+        this.safeSendEvent(client, eventPayload, serialized);
+      }
+    } catch (error) {
+      this.logger.error(
+        `[WebSocket] publishEvent failed: ${error?.name || "Error"}`,
       );
     }
   }

@@ -23,7 +23,12 @@ export interface MatchDetails {
     away: TeamInfo
   }
   status: 'upcoming' | 'live' | 'completed'
+  maxInnings?: number
+  maxOvers?: number
   currentInnings: number
+  firstInningsScore?: number | null
+  target?: number | null
+  result?: string | null
   score: number
   batRuns: number
   wickets: number
@@ -105,7 +110,12 @@ export type ConnectionStatus =
 export interface MatchSnapshot {
   matchId: string
   status: 'upcoming' | 'live' | 'completed'
+  maxInnings?: number
+  maxOvers?: number
   currentInnings: number
+  firstInningsScore?: number | null
+  target?: number | null
+  result?: string | null
   score: number
   batRuns: number
   wickets: number
@@ -127,3 +137,87 @@ export interface BallWebSocketEvent extends BallRecord {
   type: 'ball'
   matchSnapshot?: MatchSnapshot
 }
+
+export type PredictionBucket = '0-5' | '6-10' | '11+'
+
+export interface ChatMessageRecord {
+  id?: string
+  matchId: string
+  userId?: string
+  username: string
+  message: string
+  createdAt: string
+}
+
+export interface PredictionRecord {
+  id?: string
+  matchId: string
+  userId?: string
+  username: string
+  innings: number
+  over: number
+  bucket: PredictionBucket
+  scored: boolean
+  actualRuns: number | null
+  actualBucket: PredictionBucket | null
+  pointsAwarded: number
+  isExact: boolean
+  scoredAt: string | null
+  createdAt: string
+}
+
+export interface LeaderboardEntry {
+  rank: number
+  userId: string
+  username: string
+  totalPoints: number
+  correctPredictions: number
+  totalPredictions: number
+}
+
+export interface ChatListResponse {
+  success: boolean
+  matchId: string
+  count: number
+  messages: ChatMessageRecord[]
+}
+
+export interface PostChatResponse {
+  success: boolean
+  message: ChatMessageRecord
+}
+
+export interface SubmitPredictionResponse {
+  success: boolean
+  prediction: PredictionRecord
+}
+
+export interface MyPredictionsResponse {
+  success: boolean
+  matchId: string
+  count: number
+  predictions: PredictionRecord[]
+}
+
+export interface LeaderboardResponse {
+  success: boolean
+  matchId: string
+  count: number
+  leaderboard: LeaderboardEntry[]
+}
+
+export type AuxiliaryWebSocketEvent =
+  | {
+      type: 'chat_message'
+      matchId: string
+      message: ChatMessageRecord
+    }
+  | {
+      type: 'leaderboard_updated'
+      matchId: string
+      innings: number
+      over: number
+      scoredCount?: number
+      totalRuns?: number
+      actualBucket?: PredictionBucket | null
+    }
