@@ -1,4 +1,8 @@
 const {
+  createAndStartMatch,
+  startMatchSimulator,
+} = require("../services/matchLifecycleService");
+const {
   getBallsByMatch,
   getMatchWithScore,
   listMatchesWithScores,
@@ -143,20 +147,24 @@ async function simulateMatch(req, res) {
   }
 
   if (action === "start") {
-    if (existingMatch.status === "completed") {
-      return res.status(409).json({
-        success: false,
-        code: "MATCH_COMPLETED",
-        message: existingMatch.result || "Match is already completed.",
+    try {
+      const { match, simulator } = await startMatchSimulator(id);
+      return res.json({
+        success: true,
+        action,
+        simulator,
+        match,
       });
+    } catch (error) {
+      if (error && error.statusCode) {
+        return res.status(error.statusCode).json({
+          success: false,
+          ...(error.code ? { code: error.code } : {}),
+          message: error.message,
+        });
+      }
+      throw error;
     }
-    const simulator = simulatorService.start(id);
-    return res.json({
-      success: true,
-      action,
-      simulator,
-      match: existingMatch,
-    });
   }
 
   if (action === "stop") {
@@ -207,9 +215,40 @@ async function simulateMatch(req, res) {
   }
 }
 
+async function createMatch(req, res) {
+  const { matchId, title, venue, maxOvers, startSimulator = true } =
+    req.body || {};
+
+  try {
+    const { match, simulator } = await createAndStartMatch({
+      matchId,
+      title,
+      venue,
+      ...(maxOvers !== undefined ? { maxOvers } : {}),
+      startSimulator,
+    });
+
+    return res.status(201).json({
+      success: true,
+      match,
+      simulator,
+    });
+  } catch (error) {
+    if (error && error.statusCode) {
+      return res.status(error.statusCode).json({
+        success: false,
+        ...(error.code ? { code: error.code } : {}),
+        message: error.message,
+      });
+    }
+    throw error;
+  }
+}
+
 module.exports = {
   DEFAULT_BALL_LIMIT,
   MAX_BALL_LIMIT,
+  createMatch,
   getMatch,
   getMatchBalls,
   listMatches,

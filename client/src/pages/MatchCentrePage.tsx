@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { useAuth } from '../auth/useAuth'
+import { AICommentary } from '../components/match/AICommentary'
+import { AskMatch } from '../components/match/AskMatch'
 import { BallCommentary } from '../components/match/BallCommentary'
 import { CurrentPlayers } from '../components/match/CurrentPlayers'
 import { FanChat } from '../components/match/FanChat'
@@ -10,6 +12,7 @@ import { MatchHeader } from '../components/match/MatchHeader'
 import { OverPredictionCard } from '../components/match/OverPredictionCard'
 import { RecentBalls } from '../components/match/RecentBalls'
 import { useMatchWebSocket } from '../hooks/useMatchWebSocket'
+import { fetchCommentary } from '../lib/aiApi'
 import { ApiError } from '../lib/api'
 import {
   fetchChatMessages,
@@ -27,6 +30,7 @@ import type {
   BallRecord,
   BallWebSocketEvent,
   ChatMessageRecord,
+  CommentaryRecord,
   LeaderboardEntry,
   MatchDetails,
   PredictionRecord,
@@ -87,9 +91,43 @@ export function MatchCentrePage() {
   const [isLeaderboardLoading, setIsLeaderboardLoading] = useState(true)
   const [leaderboardError, setLeaderboardError] = useState<string | null>(null)
 
+  const [commentary, setCommentary] = useState<CommentaryRecord[]>([])
+  const [isCommentaryLoading, setIsCommentaryLoading] = useState(true)
+  const [commentaryError, setCommentaryError] = useState<string | null>(null)
+
   const activeMatchIdRef = useRef(matchId)
   const lastSeqRef = useRef(0)
   const matchRefreshTimerRef = useRef<number | null>(null)
+
+  const upsertCommentary = useCallback((incoming: CommentaryRecord) => {
+    setCommentary((prev) => {
+      const filtered = prev.filter((item) => item.seq !== incoming.seq)
+      const next = [incoming, ...filtered].sort((a, b) => b.seq - a.seq)
+      return next.length > 100 ? next.slice(0, 100) : next
+    })
+  }, [])
+
+  const loadCommentary = useCallback(async (targetMatchId: string) => {
+    setIsCommentaryLoading(true)
+    setCommentaryError(null)
+    try {
+      const response = await fetchCommentary(targetMatchId, {
+        limit: 50,
+        order: 'desc',
+      })
+      if (activeMatchIdRef.current !== targetMatchId) return
+      setCommentary(response.commentary)
+    } catch (caught) {
+      if (activeMatchIdRef.current !== targetMatchId) return
+      setCommentaryError(
+        caught instanceof Error ? caught.message : 'Unable to load commentary.',
+      )
+    } finally {
+      if (activeMatchIdRef.current === targetMatchId) {
+        setIsCommentaryLoading(false)
+      }
+    }
+  }, [])
 
   const appendChatMessage = useCallback((incoming: ChatMessageRecord) => {
     setChatMessages((prev) => {
@@ -372,9 +410,27 @@ export function MatchCentrePage() {
         if (user) {
           void loadMyPredictions(event.matchId)
         }
+      } else if (event.type === 'commentary') {
+        upsertCommentary({
+          matchId: event.matchId,
+          seq: event.seq,
+          innings: event.innings,
+          over: event.over,
+          ball: event.ball,
+          text: event.text,
+          status: event.status,
+          errorCode: event.errorCode ?? null,
+          generatedAt: event.generatedAt,
+        })
       }
     },
-    [appendChatMessage, loadLeaderboard, loadMyPredictions, user],
+    [
+      appendChatMessage,
+      loadLeaderboard,
+      loadMyPredictions,
+      upsertCommentary,
+      user,
+    ],
   )
 
   const { connectionStatus, reconnectAttempt, reconnectNow, syncProcessedSeq } =
@@ -404,6 +460,7 @@ export function MatchCentrePage() {
         initialLoadRef.current({ initial: true }),
         loadChat(matchId),
         loadLeaderboard(matchId),
+        loadCommentary(matchId),
       ])
     }
     void run()
@@ -415,7 +472,7 @@ export function MatchCentrePage() {
         matchRefreshTimerRef.current = null
       }
     }
-  }, [loadChat, loadLeaderboard, matchId])
+  }, [loadChat, loadCommentary, loadLeaderboard, matchId])
 
   useEffect(() => {
     if (!user) {
@@ -511,6 +568,23 @@ export function MatchCentrePage() {
             <LiveScoreboard match={match} />
             <CurrentPlayers match={match} />
             <RecentBalls balls={balls} />
+
+            <div className="community-grid">
+              <AICommentary
+                balls={balls}
+                commentary={commentary}
+                error={commentaryError}
+                isLoading={isCommentaryLoading}
+                matchStatus={match.status}
+                onRetry={() => {
+                  void loadCommentary(match.matchId)
+                }}
+              />
+              <AskMatch
+                isAuthenticated={Boolean(user)}
+                matchId={match.matchId}
+              />
+            </div>
 
             <div className="community-grid">
               <FanChat

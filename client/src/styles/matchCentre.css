@@ -952,6 +952,146 @@
   }
 }
 
+.ai-commentary-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 320px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.ai-commentary-item {
+  display: grid;
+  grid-template-columns: 58px minmax(0, 1fr);
+  gap: 12px;
+  padding: 12px 2px;
+  border-bottom: 1px solid #eef1ea;
+}
+
+.ai-commentary-item:last-child {
+  border-bottom: 0;
+}
+
+.ai-commentary-meta {
+  display: flex;
+  flex-direction: column;
+}
+
+.ai-commentary-text {
+  margin: 0;
+  color: #17211d;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.ai-commentary-pending {
+  margin: 0;
+  color: #6b7a2c;
+  font-size: 12px;
+  font-style: italic;
+}
+
+.ai-commentary-muted {
+  margin: 0;
+  color: #7d877b;
+  font-size: 12px;
+}
+
+.ask-empty {
+  margin-bottom: 14px;
+}
+
+.ask-empty-title {
+  margin: 0 0 10px;
+  color: #667164;
+  font-size: 12px;
+}
+
+.ask-suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ask-chip-btn {
+  border: 1px solid #dfe4dc;
+  border-radius: 999px;
+  padding: 6px 12px;
+  background: #f5f7f2;
+  color: #243129;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.ask-chip-btn:hover:not(:disabled) {
+  border-color: #93bb39;
+  background: #eef6db;
+}
+
+.ask-chip-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.ask-history-list {
+  list-style: none;
+  margin: 0 0 14px;
+  padding: 0;
+  max-height: 290px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ask-history-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ask-question-bubble,
+.ask-answer-bubble {
+  margin: 0;
+  border-radius: 10px;
+  padding: 9px 12px;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.ask-question-bubble {
+  background: #14221d;
+  color: #f4f6ed;
+}
+
+.ask-answer-bubble {
+  background: #f4f8e8;
+  border: 1px solid #dce9bc;
+  color: #17211d;
+}
+
+.ask-role-label {
+  display: block;
+  margin-bottom: 2px;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.9px;
+  text-transform: uppercase;
+  opacity: 0.72;
+}
+
+.ask-loading-note {
+  margin: 0 0 10px;
+  color: #5b665c;
+  font-size: 12px;
+  font-style: italic;
+}
+
 @media (max-width: 760px) {
   .match-grid-cards {
     grid-template-columns: 1fr;

@@ -1,4 +1,4 @@
-import { Navigate, Route, Routes } from 'react-router-dom'
+import { Navigate, Route, Routes, useParams } from 'react-router-dom'
 import './App.css'
 import { useAuth } from './auth/useAuth'
 import { GuestRoute, ProtectedRoute } from './components/ProtectedRoute'
@@ -6,6 +6,11 @@ import { DashboardPage } from './pages/DashboardPage'
 import { LoginPage } from './pages/LoginPage'
 import { MatchCentrePage } from './pages/MatchCentrePage'
 import { SignupPage } from './pages/SignupPage'
+
+function KeyedMatchCentre() {
+  const { matchId = 'demo' } = useParams<{ matchId: string }>()
+  return <MatchCentrePage key={matchId} />
+}
 
 function HomeRedirect() {
   const { user, isLoading } = useAuth()
@@ -27,7 +32,7 @@ export default function App() {
       <Route element={<ProtectedRoute />}>
         <Route path="/dashboard" element={<DashboardPage />} />
       </Route>
-      <Route path="/matches/:matchId" element={<MatchCentrePage />} />
+      <Route path="/matches/:matchId" element={<KeyedMatchCentre />} />
       <Route path="/" element={<HomeRedirect />} />
       <Route path="*" element={<HomeRedirect />} />
     </Routes>

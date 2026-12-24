@@ -206,6 +206,40 @@ export interface LeaderboardResponse {
   leaderboard: LeaderboardEntry[]
 }
 
+export type CommentaryStatus = 'pending' | 'processing' | 'completed' | 'failed'
+
+export interface CommentaryRecord {
+  id?: string
+  matchId: string
+  ballId?: string
+  seq: number
+  innings: number
+  over: number
+  ball: number
+  text: string
+  status: CommentaryStatus
+  errorCode: string | null
+  generatedAt: string | null
+  createdAt?: string
+}
+
+export interface CommentaryListResponse {
+  success: boolean
+  matchId: string
+  order: 'asc' | 'desc'
+  sinceSeq: number
+  limit: number
+  count: number
+  commentary: CommentaryRecord[]
+}
+
+export interface AskMatchResponse {
+  success: boolean
+  answer: string
+  matchId: string
+  contextAvailable: boolean
+}
+
 export type AuxiliaryWebSocketEvent =
   | {
       type: 'chat_message'
@@ -220,4 +254,16 @@ export type AuxiliaryWebSocketEvent =
       scoredCount?: number
       totalRuns?: number
       actualBucket?: PredictionBucket | null
+    }
+  | {
+      type: 'commentary'
+      matchId: string
+      seq: number
+      innings: number
+      over: number
+      ball: number
+      text: string
+      status: CommentaryStatus
+      errorCode?: string | null
+      generatedAt: string | null
     }

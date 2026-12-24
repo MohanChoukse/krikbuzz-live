@@ -564,6 +564,89 @@ async function generateAndPersistNextBall(matchId, outcomeGenerator) {
   };
 }
 
+function generateFreshMatchId() {
+  const datePart = new Date().toISOString().slice(0, 10);
+  const randPart = Math.random().toString(36).slice(2, 7);
+  return `demo-${datePart}-${randPart}`;
+}
+
+/**
+ * Safely creates a brand-new T20 match in a valid first-innings live state with
+ * its own isolated SequenceCounter. Never overwrites or deletes existing matches.
+ */
+async function createFreshMatch({
+  matchId,
+  title = "India vs Australia",
+  venue = "Melbourne Cricket Ground",
+  format = "T20 Live Demo",
+  maxOvers = MAX_OVERS_PER_INNINGS,
+} = {}) {
+  const resolvedId =
+    typeof matchId === "string" && matchId.trim().length > 0
+      ? matchId.trim()
+      : generateFreshMatchId();
+
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(resolvedId)) {
+    const error = new Error(
+      "matchId must be 1–64 characters containing only letters, numbers, hyphens, or underscores.",
+    );
+    error.statusCode = 400;
+    error.code = "INVALID_MATCH_ID";
+    throw error;
+  }
+
+  if (!Number.isInteger(maxOvers) || maxOvers < 1 || maxOvers > 50) {
+    const error = new Error("maxOvers must be an integer between 1 and 50.");
+    error.statusCode = 400;
+    error.code = "INVALID_MAX_OVERS";
+    throw error;
+  }
+
+  const existing = await Match.exists({ matchId: resolvedId });
+  if (existing) {
+    const error = new Error(
+      `Match "${resolvedId}" already exists. Choose a unique matchId to preserve historical data.`,
+    );
+    error.statusCode = 409;
+    error.code = "MATCH_EXISTS";
+    throw error;
+  }
+
+  try {
+    const created = await Match.create({
+      ...DEMO_MATCH_TEMPLATE,
+      matchId: resolvedId,
+      title: String(title || "India vs Australia").trim().slice(0, 120),
+      venue: String(venue || "Melbourne Cricket Ground").trim().slice(0, 120),
+      format: String(format || "T20 Live Demo").trim().slice(0, 60),
+      maxInnings: MAX_INNINGS,
+      maxOvers,
+      currentInnings: 1,
+      firstInningsScore: null,
+      target: null,
+      result: null,
+      status: "live",
+      score: 0,
+      wickets: 0,
+      legalBalls: 0,
+      currentOver: "0.0",
+      currentRunRate: 0,
+      lastSeq: 0,
+    });
+
+    await syncSequenceFloor(resolvedId, 0);
+    return formatMatchDTO(created.toObject(), await calculateCurrentScoreFromDB(resolvedId, 1));
+  } catch (error) {
+    if (error && error.code === 11000) {
+      const conflict = new Error(`Match "${resolvedId}" already exists.`);
+      conflict.statusCode = 409;
+      conflict.code = "MATCH_EXISTS";
+      throw conflict;
+    }
+    throw error;
+  }
+}
+
 module.exports = {
   DEMO_MATCH_ID,
   DEMO_MATCH_TEMPLATE,
@@ -572,10 +655,12 @@ module.exports = {
   WICKETS_PER_INNINGS,
   computeMatchResult,
   createBallWithNextSeq,
+  createFreshMatch,
   ensureDemoMatch,
   formatBallDTO,
   formatMatchDTO,
   generateAndPersistNextBall,
+  generateFreshMatchId,
   getBallsByMatch,
   getMatchWithScore,
   isInningsFinished,

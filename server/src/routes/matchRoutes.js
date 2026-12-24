@@ -1,4 +1,5 @@
 const express = require("express");
+const { askMatch, getCommentary } = require("../controllers/aiController");
 const {
   createPrediction,
   getChatMessages,
@@ -7,6 +8,7 @@ const {
   postChatMessage,
 } = require("../controllers/communityController");
 const {
+  createMatch,
   getMatch,
   getMatchBalls,
   listMatches,
@@ -22,6 +24,13 @@ const defaultChatRateLimiter = require("../services/chatRateLimiter");
 const router = express.Router();
 
 router.get("/", listMatches);
+router.post(
+  "/",
+  requireSameOrigin,
+  authenticateToken,
+  requireRole("admin"),
+  createMatch,
+);
 router.get("/:id", getMatch);
 router.get("/:id/balls", getMatchBalls);
 router.post(
@@ -51,5 +60,8 @@ router.post(
 );
 router.get("/:id/predictions/me", authenticateToken, getMyPredictions);
 router.get("/:id/leaderboard", getLeaderboard);
+
+router.get("/:id/commentary", getCommentary);
+router.post("/:id/ask", requireSameOrigin, authenticateToken, askMatch);
 
 module.exports = router;

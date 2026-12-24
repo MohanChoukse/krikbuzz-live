@@ -1,7 +1,8 @@
-import { apiRequest } from './api'
+import { apiRequest } from './api.ts'
 import type {
   BallRecord,
   BallsResponse,
+  MatchDetails,
   MatchResponse,
   MatchesResponse,
 } from '../types/match'
@@ -12,6 +13,70 @@ export function fetchMatches(): Promise<MatchesResponse> {
 
 export function fetchMatch(matchId: string): Promise<MatchResponse> {
   return apiRequest<MatchResponse>(`/matches/${encodeURIComponent(matchId)}`)
+}
+
+export interface CreateFreshMatchOptions {
+  matchId?: string
+  title?: string
+  venue?: string
+  maxOvers?: number
+  startSimulator?: boolean
+}
+
+export function createFreshMatch(
+  options: CreateFreshMatchOptions = {},
+): Promise<MatchResponse> {
+  return apiRequest<MatchResponse>('/matches', {
+    method: 'POST',
+    body: JSON.stringify(options),
+  })
+}
+
+export interface CreateFreshMatchResult {
+  matchId: string
+  response: MatchResponse
+  refreshedMatches: MatchDetails[]
+}
+
+/**
+ * Creates a fresh match, verifies its simulator started automatically, and
+ * refreshes the match list. Throws an explicit error if the simulator failed to start.
+ */
+export async function createAndStartFreshMatch(
+  options: CreateFreshMatchOptions = {},
+  deps: {
+    createFn?: (opts: CreateFreshMatchOptions) => Promise<MatchResponse>
+    listFn?: () => Promise<MatchesResponse>
+  } = {},
+): Promise<CreateFreshMatchResult> {
+  const createFn = deps.createFn ?? createFreshMatch
+  const listFn = deps.listFn ?? fetchMatches
+  const shouldStart = options.startSimulator !== false
+
+  const response = await createFn({
+    ...options,
+    startSimulator: shouldStart,
+  })
+
+  if (shouldStart && !response.simulator?.running) {
+    throw new Error(
+      `Match "${response.match.matchId}" was created, but its simulator did not start automatically.`,
+    )
+  }
+
+  let refreshedMatches: MatchDetails[] = [response.match]
+  try {
+    const listResponse = await listFn()
+    refreshedMatches = listResponse.matches
+  } catch {
+    // Preserve created match even if list refresh momentarily fails.
+  }
+
+  return {
+    matchId: response.match.matchId,
+    response,
+    refreshedMatches,
+  }
 }
 
 export interface FetchBallsOptions {

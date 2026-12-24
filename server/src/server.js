@@ -4,11 +4,10 @@ const http = require("http");
 const mongoose = require("mongoose");
 const app = require("./app");
 const connectDB = require("./config/db");
-const { DEMO_MATCH_ID, ensureDemoMatch } = require("./services/matchService");
-const {
-  scoreCompletedOver,
-  scorePendingCompletedOvers,
-} = require("./services/predictionService");
+const commentaryService = require("./services/commentaryService");
+const { recoverLiveMatchSimulators } = require("./services/matchLifecycleService");
+const { ensureDemoMatch } = require("./services/matchService");
+const { scoreCompletedOver } = require("./services/predictionService");
 const simulatorService = require("./services/simulatorService");
 const websocketService = require("./services/websocketService");
 
@@ -17,18 +16,16 @@ const port = process.env.PORT || 5000;
 async function startServer() {
   try {
     await connectDB();
-    const demoMatch = await ensureDemoMatch();
-    await scorePendingCompletedOvers(DEMO_MATCH_ID).catch((error) => {
-      console.error(
-        `[Predictions:${DEMO_MATCH_ID}] Startup sweep failed:`,
-        error?.name || "Error",
-      );
-    });
+    await ensureDemoMatch();
 
     const server = http.createServer(app);
     websocketService.attach(server);
     simulatorService.setOnBallPersisted(({ ball, match }) => {
+      // Broadcast ball event immediately; never wait for AI commentary.
       websocketService.publishBall(ball, match);
+
+      // Enqueue AI commentary asynchronously (non-blocking, bounded concurrency).
+      commentaryService.enqueueBall({ ball, match });
 
       // Score predictions once an over completes (6th legal delivery persisted).
       if (ball.legalDelivery && ball.ball === 6) {
@@ -58,19 +55,22 @@ async function startServer() {
     server.listen(port, () => {
       console.log(`Server listening on port ${port}`);
       console.log(`WebSocket endpoint ready on path /ws`);
-      if (demoMatch.status === "completed") {
-        console.log(
-          `Demo match "${DEMO_MATCH_ID}" is already completed; simulator not started.`,
-        );
-      } else {
-        simulatorService.start(DEMO_MATCH_ID);
-        console.log(`Demo match simulator started for "${DEMO_MATCH_ID}".`);
-      }
+      void recoverLiveMatchSimulators()
+        .then((summary) => {
+          console.log("[Lifecycle] Startup recovery summary:", summary);
+        })
+        .catch((error) => {
+          console.error(
+            "[Lifecycle] Startup recovery error:",
+            error?.name || "Error",
+          );
+        });
     });
 
     const shutdown = async () => {
       simulatorService.stopAll();
       simulatorService.setOnBallPersisted(null);
+      await commentaryService.shutdown();
       await websocketService.close();
       await new Promise((resolve) => server.close(resolve));
       await mongoose.disconnect();

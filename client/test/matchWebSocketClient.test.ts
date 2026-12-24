@@ -306,4 +306,20 @@ test('parseAuxiliaryEventMessage validates chat_message and leaderboard_updated 
     ),
     null,
   )
+
+  const commentaryEvent = parseAuxiliaryEventMessage(
+    JSON.stringify({
+      type: 'commentary',
+      matchId: 'demo',
+      seq: 12,
+      innings: 1,
+      over: 1,
+      ball: 6,
+      text: 'Cracking shot through extra cover for four!',
+      status: 'completed',
+      generatedAt: '2026-12-24T09:20:00.000Z',
+    }),
+    'demo',
+  )
+  assert.equal(commentaryEvent?.type, 'commentary')
 })

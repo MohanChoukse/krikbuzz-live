@@ -206,6 +206,10 @@ class MatchSimulatorService {
       runImmediately = false,
     } = {},
   ) {
+    if (typeof matchId !== "string" || matchId.trim().length === 0) {
+      throw new Error("A valid matchId is required to start the simulator.");
+    }
+
     const entry = this.getOrCreateEntry(matchId);
 
     if (entry.running) {
@@ -226,6 +230,21 @@ class MatchSimulatorService {
     }
 
     return this.getStatus(matchId);
+  }
+
+  isRunning(matchId) {
+    const entry = this.loops.get(matchId);
+    return Boolean(entry && entry.running);
+  }
+
+  getActiveMatchIds() {
+    const active = [];
+    for (const [matchId, entry] of this.loops.entries()) {
+      if (entry.running) {
+        active.push(matchId);
+      }
+    }
+    return active;
   }
 
   stop(matchId) {

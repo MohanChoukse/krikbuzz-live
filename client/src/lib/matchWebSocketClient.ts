@@ -302,6 +302,33 @@ export function parseAuxiliaryEventMessage(
     }
   }
 
+  if (
+    msg.type === 'commentary' &&
+    isPositiveInt(msg.seq) &&
+    isPositiveInt(msg.innings) &&
+    isNonNegativeInt(msg.over) &&
+    isPositiveInt(msg.ball) &&
+    msg.ball <= 6 &&
+    typeof msg.text === 'string' &&
+    (msg.status === 'pending' ||
+      msg.status === 'processing' ||
+      msg.status === 'completed' ||
+      msg.status === 'failed')
+  ) {
+    return {
+      type: 'commentary',
+      matchId: expectedMatchId,
+      seq: msg.seq,
+      innings: msg.innings,
+      over: msg.over,
+      ball: msg.ball,
+      text: msg.text,
+      status: msg.status,
+      errorCode: typeof msg.errorCode === 'string' ? msg.errorCode : null,
+      generatedAt: typeof msg.generatedAt === 'string' ? msg.generatedAt : null,
+    }
+  }
+
   return null
 }
 

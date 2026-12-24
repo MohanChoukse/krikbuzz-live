@@ -224,5 +224,38 @@ ws.onclose = (event) => console.log('Closed:', event.code, event.reason)
 
 ### Required Environment Variables
 
-- `GEMINI_API_KEY`: Server-side API key used by `moderationService.js`. Never exposed to the client.
+- `GEMINI_API_KEY`: Server-side API key used by moderation, commentary, and Ask the Match. Never exposed to the client.
 - `GEMINI_MODEL`: Optional override (default `gemini-3.5-flash-lite`).
+
+---
+
+## Fresh Match Creation & T20 Lifecycle
+
+- `POST /api/matches` (admin-only) delegates to `matchLifecycleService.createAndStartMatch()`:
+  - Persists a brand-new T20 match (`currentInnings: 1`, `score: 0/0`, `status: "live"`) with an isolated `SequenceCounter` (`ball_seq:<matchId>`). Existing matches return `409 Conflict` and are never overwritten.
+  - **Automatically starts** its simulator immediately after persistence succeeds (unless `startSimulator: false` is explicitly passed) and verifies `simulator.running === true` before returning `201 Created`. Never starts a simulator if DB persistence fails.
+- `matchLifecycleService.startMatchSimulator(matchId)` is strictly idempotent: validates match ID (`400`), confirms existence (`404`), rejects completed or legacy `currentInnings > maxInnings` matches (`409 MATCH_COMPLETED`), syncs `SequenceCounter` floor via `$max`, and ensures at most one active loop per match.
+- **Server restart recovery (`recoverLiveMatchSimulators()`):** After MongoDB connects on startup, queries `{ status: "live" }`, skips ineligible/legacy matches (`currentInnings > maxInnings`), sweeps any pending completed overs idempotently, and resumes each valid live match simulator once. Concurrent recovery calls share a single in-flight pass, and per-match failures are isolated without crashing the server.
+- `matchService.generateAndPersistNextBall()` enforces T20 rules:
+  - Maximum `2` innings (`maxInnings = 2`) and `20` overs per innings (`maxOvers = 20`, `120` legal balls).
+  - An innings ends at `10` wickets, `20` completed overs, or when the chasing team reaches `target` (`firstInningsScore + 1`) in innings `2`.
+  - When innings `2` ends, `status` becomes `"completed"`, `result` is stored, the simulator stops permanently, no further balls broadcast, and both predictions and simulate `start`/`step` return `409 MATCH_COMPLETED`.
+  - Legacy matches already past `maxInnings` (such as historical `demo`) are marked `"completed"` safely without deleting balls, chat, or predictions.
+
+---
+
+## AI Ball-by-Ball Commentary (Async Queue)
+
+- Model: **`Commentary`** (`matchId`, `ballId`, `seq`, `innings`, `over`, `ball`, `text`, `status`: `pending | processing | completed | failed`, `attempts`, `errorCode`, `generatedAt`, timestamps). Unique indexes on `{ matchId: 1, seq: 1 }` and `{ matchId: 1, ballId: 1 }`.
+- Queue: `commentaryService.js` runs an in-process FIFO queue (`maxConcurrency = 2`, `maxQueueSize = 200`, `maxAttempts = 3` with backoff `[600, 1800, 4000]ms` for retryable failures only).
+- Non-blocking guarantee: `enqueueBall()` returns immediately via `setImmediate` after `websocketService.publishBall()`. Gemini latency or outages never block persistence, scoring, simulation, or ball broadcasting.
+- Auxiliary WS event: `{ type: "commentary", matchId, seq, innings, over, ball, text, status, generatedAt }` published via `publishEvent()` — never increments ball `seq` and never enters replay buffers.
+- Historical balls are **not** auto-queued on server restart.
+
+---
+
+## Ask the Match (Grounded AI Assistant)
+
+- `POST /api/matches/:id/ask` (authenticated, same-origin, `question` 1–300 chars) loads the selected match and current innings deliveries (`limit 500`), calculates deterministic cricket stats via `scoringService` (`score`, `wickets`, `overs`, `legalBalls`, `runRate`, `extras`, `boundaries`, `currentPartnership`, `previousCompletedOver`, `lastBall`, `topScorer`, `topBowler`, `currentBatsman`, `currentBowler`, and innings-2 chase math).
+- Deterministic guards refuse prompt injection/secret probes, personal-information requests, missing player data, missing completed overs, and missing chase targets without calling Gemini.
+- Gemini receives structured verified JSON context + strict `systemInstruction` treating `<question>` as untrusted input. Provider failures/timeouts return clean `503` without fabricating answers or leaking secrets.
