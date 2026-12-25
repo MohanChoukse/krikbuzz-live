@@ -9,7 +9,7 @@ See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full system design, WebSocket p
 - **Frontend:** React 19, TypeScript, Vite, React Router, native WebSocket API
 - **Backend:** Node.js (v22+), Express 5 (CommonJS), `ws`, JWT + bcryptjs + HttpOnly cookies, Helmet, CORS
 - **Database:** MongoDB Atlas / Mongoose 9
-- **AI:** Google Gemini Developer API (`GEMINI_API_KEY`, default model `gemini-3.5-flash-lite`)
+- **AI:** Google Gemini Developer API with five server-side credentials (default model `gemini-3.5-flash-lite`)
 
 ## Folder Structure
 
@@ -46,8 +46,13 @@ Create `server/.env` (ignored by Git; never commit actual values):
 - `CLIENT_URL` (defaults to `http://localhost:5173`)
 - `MONGODB_URI`
 - `JWT_SECRET` (private secret, at least 32 characters)
-- `GEMINI_API_KEY` (server-side only, used for moderation, commentary, and Ask the Match)
-- `GEMINI_MODEL` (optional override, defaults to `gemini-3.5-flash-lite`)
+- `COMMENTARY_GEMINI_API_KEY` and `COMMENTARY_GEMINI_FALLBACK_API_KEY`
+- `ASK_MATCH_GEMINI_API_KEY`
+- `MATCH_SUMMARY_GEMINI_API_KEY`
+- `CHAT_MODERATION_GEMINI_API_KEY`
+- `COMMENTARY_GEMINI_MODEL`, `COMMENTARY_GEMINI_FALLBACK_MODEL`, `ASK_MATCH_GEMINI_MODEL`, `MATCH_SUMMARY_GEMINI_MODEL`, `CHAT_MODERATION_GEMINI_MODEL` (optional; default `gemini-3.5-flash-lite`)
+- `COMMENTARY_GEMINI_QUOTA_GROUP`, `COMMENTARY_GEMINI_FALLBACK_QUOTA_GROUP`, `ASK_MATCH_GEMINI_QUOTA_GROUP`, `MATCH_SUMMARY_GEMINI_QUOTA_GROUP`, `CHAT_MODERATION_GEMINI_QUOTA_GROUP`. Keys in the same Google Cloud project must share a group; use separate groups only for independently verified projects.
+- `COMMENTARY_GEMINI_DAILY_REQUEST_BUDGET` (default `250`; bounds commentary API use and leaves headroom for other shared-project modules)
 
 Optional frontend environment variables:
 

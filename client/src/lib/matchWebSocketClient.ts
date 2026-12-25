@@ -214,6 +214,7 @@ export function parseBallEventMessage(
   const event: BallWebSocketEvent = {
     type: 'ball',
     matchId: expectedMatchId,
+    ...(isPositiveInt(msg.cycleNumber) ? { cycleNumber: msg.cycleNumber } : {}),
     seq: msg.seq,
     innings: msg.innings,
     over: msg.over,
@@ -318,14 +319,42 @@ export function parseAuxiliaryEventMessage(
     return {
       type: 'commentary',
       matchId: expectedMatchId,
+      ...(isPositiveInt(msg.cycleNumber) ? { cycleNumber: msg.cycleNumber } : {}),
       seq: msg.seq,
       innings: msg.innings,
       over: msg.over,
       ball: msg.ball,
       text: msg.text,
+      ...(typeof msg.fallbackText === 'string'
+        ? { fallbackText: msg.fallbackText }
+        : {}),
+      ...(typeof msg.isFallback === 'boolean'
+        ? { isFallback: msg.isFallback }
+        : {}),
+      ...(typeof msg.credentialLabel === 'string'
+        ? { credentialLabel: msg.credentialLabel }
+        : {}),
       status: msg.status,
       errorCode: typeof msg.errorCode === 'string' ? msg.errorCode : null,
       generatedAt: typeof msg.generatedAt === 'string' ? msg.generatedAt : null,
+    }
+  }
+
+  if (
+    msg.type === 'cycle_started' &&
+    isPositiveInt(msg.previousCycleNumber) &&
+    isPositiveInt(msg.cycleNumber)
+  ) {
+    return {
+      type: 'cycle_started',
+      matchId: expectedMatchId,
+      previousCycleNumber: msg.previousCycleNumber,
+      cycleNumber: msg.cycleNumber,
+      previousCycleResult:
+        typeof msg.previousCycleResult === 'string'
+          ? msg.previousCycleResult
+          : null,
+      ...(isPositiveInt(msg.seq) ? { seq: msg.seq } : {}),
     }
   }
 

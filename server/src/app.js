@@ -1,8 +1,11 @@
 const cors = require("cors");
 const express = require("express");
 const helmet = require("helmet");
+const { getAdminAIMetrics } = require("./controllers/aiController");
+const { authenticateToken, requireRole } = require("./middleware/auth");
 const authRoutes = require("./routes/authRoutes");
 const matchRoutes = require("./routes/matchRoutes");
+const { getAIHealthStatus, MODULE_DEFINITIONS } = require("./services/aiProvider");
 
 const app = express();
 
@@ -19,8 +22,47 @@ app.get("/api/health", (req, res) => {
   res.json({ status: "ok" });
 });
 
+app.get("/api/ai/status", async (req, res) => {
+  const moduleName = req.query.module === undefined ? "commentary" : req.query.module;
+  if (
+    typeof moduleName !== "string" ||
+    !Object.prototype.hasOwnProperty.call(MODULE_DEFINITIONS, moduleName)
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: "Unsupported AI module.",
+    });
+  }
+
+  try {
+    const status = await getAIHealthStatus({ moduleName });
+    return res.status(200).json({ success: true, ai: status });
+  } catch (error) {
+    console.error(
+      `[AIStatus:${moduleName}] Status check failed:`,
+      error?.name || "Error",
+    );
+    return res.status(503).json({
+      success: false,
+      ai: {
+        provider: "gemini",
+        moduleName,
+        available: false,
+        errorCode: "status_check_failed",
+        message: "Unable to check AI service status.",
+      },
+    });
+  }
+});
+
 app.use("/api/auth", authRoutes);
 app.use("/api/matches", matchRoutes);
+app.get(
+  "/api/admin/ai/metrics",
+  authenticateToken,
+  requireRole("admin"),
+  getAdminAIMetrics,
+);
 
 app.use((error, req, res, next) => {
   if (res.headersSent) {

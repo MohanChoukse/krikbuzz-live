@@ -5,6 +5,7 @@
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
+    "seed:admin": "node src/scripts/seedAdmin.js",
     "test": "node --test"
   },
   "keywords": [],

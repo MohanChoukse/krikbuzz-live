@@ -23,6 +23,9 @@ export interface MatchDetails {
     away: TeamInfo
   }
   status: 'upcoming' | 'live' | 'completed'
+  continuousCycles?: boolean
+  cycleNumber?: number
+  lastCompletedCycleResult?: string | null
   maxInnings?: number
   maxOvers?: number
   currentInnings: number
@@ -61,6 +64,7 @@ export interface SimulatorStatus {
 export interface BallRecord {
   id?: string
   matchId: string
+  cycleNumber?: number
   seq: number
   innings: number
   over: number
@@ -110,6 +114,9 @@ export type ConnectionStatus =
 export interface MatchSnapshot {
   matchId: string
   status: 'upcoming' | 'live' | 'completed'
+  continuousCycles?: boolean
+  cycleNumber?: number
+  lastCompletedCycleResult?: string | null
   maxInnings?: number
   maxOvers?: number
   currentInnings: number
@@ -152,6 +159,7 @@ export interface ChatMessageRecord {
 export interface PredictionRecord {
   id?: string
   matchId: string
+  cycleNumber?: number
   userId?: string
   username: string
   innings: number
@@ -172,6 +180,7 @@ export interface LeaderboardEntry {
   username: string
   totalPoints: number
   correctPredictions: number
+  scoredPredictions?: number
   totalPredictions: number
 }
 
@@ -202,9 +211,43 @@ export interface MyPredictionsResponse {
 export interface LeaderboardResponse {
   success: boolean
   matchId: string
+  cycleNumber?: number | null
   count: number
   leaderboard: LeaderboardEntry[]
 }
+
+export interface AIProviderStatus {
+  provider: 'gemini' | string
+  moduleName?: string
+  quotaGroup?: string
+  model?: string
+  available: boolean
+  keyConfigured?: boolean
+  activeCredential?: string | null
+  primaryAvailable?: boolean
+  fallbackConfigured?: boolean
+  fallbackAvailable?: boolean
+  cooldownRemainingSeconds?: number
+  cooldownSource?: 'provider' | 'local_fallback' | null
+  quotaCategory?: string | null
+  serverReachable?: boolean
+  modelInstalled?: boolean
+  latencyMs?: number
+  errorCode?: string | null
+  message?: string
+  checkedAt?: string
+}
+
+export interface AIStatusResponse {
+  success: boolean
+  ai: AIProviderStatus
+}
+
+export type AIStatusModule =
+  | 'commentary'
+  | 'ask_match'
+  | 'chat_moderation'
+  | 'match_summary'
 
 export type CommentaryStatus = 'pending' | 'processing' | 'completed' | 'failed'
 
@@ -212,15 +255,26 @@ export interface CommentaryRecord {
   id?: string
   matchId: string
   ballId?: string
+  cycleNumber?: number
   seq: number
   innings: number
   over: number
   ball: number
   text: string
+  fallbackText?: string
+  isFallback?: boolean
+  credentialLabel?: string | null
   status: CommentaryStatus
   errorCode: string | null
   generatedAt: string | null
   createdAt?: string
+}
+
+export interface CommentaryStats {
+  completedCount: number
+  primaryCount: number
+  fallbackCount: number
+  ruleBasedCount: number
 }
 
 export interface CommentaryListResponse {
@@ -230,6 +284,7 @@ export interface CommentaryListResponse {
   sinceSeq: number
   limit: number
   count: number
+  stats?: CommentaryStats
   commentary: CommentaryRecord[]
 }
 
@@ -258,12 +313,24 @@ export type AuxiliaryWebSocketEvent =
   | {
       type: 'commentary'
       matchId: string
+      cycleNumber?: number
       seq: number
       innings: number
       over: number
       ball: number
       text: string
+      fallbackText?: string
+      isFallback?: boolean
+      credentialLabel?: string | null
       status: CommentaryStatus
       errorCode?: string | null
       generatedAt: string | null
+    }
+  | {
+      type: 'cycle_started'
+      matchId: string
+      previousCycleNumber: number
+      cycleNumber: number
+      previousCycleResult: string | null
+      seq?: number
     }

@@ -1,11 +1,19 @@
-import type { BallRecord, CommentaryRecord } from '../../types/match'
+import type {
+  AIProviderStatus,
+  BallRecord,
+  CommentaryRecord,
+  CommentaryStats,
+} from '../../types/match'
+import { getAIStatusLabel } from '../../lib/aiApi'
 
 interface AICommentaryProps {
   commentary: CommentaryRecord[]
+  commentaryStats?: CommentaryStats | null
   balls: BallRecord[]
   isLoading: boolean
   error: string | null
   matchStatus: 'upcoming' | 'live' | 'completed'
+  aiStatus?: AIProviderStatus | null
   onRetry: () => void
 }
 
@@ -18,10 +26,12 @@ const MAX_DISPLAY_ITEMS = 25
  */
 export function AICommentary({
   commentary,
+  commentaryStats,
   balls,
   isLoading,
   error,
   matchStatus,
+  aiStatus,
   onRetry,
 }: AICommentaryProps) {
   const bySeq = new Map<number, CommentaryRecord>()
@@ -51,6 +61,20 @@ export function AICommentary({
     .sort((a, b) => b - a)
     .slice(0, MAX_DISPLAY_ITEMS)
 
+  const localCompleted = commentary.filter(
+    (c) => c.status === 'completed' && !c.isFallback,
+  ).length
+  const totalGenerated = Math.max(
+    commentaryStats?.completedCount ?? 0,
+    localCompleted,
+  )
+  const primaryCount = commentaryStats?.primaryCount ?? 0
+  const fallbackCount = commentaryStats?.fallbackCount ?? 0
+  const countSummary =
+    fallbackCount > 0
+      ? `${totalGenerated} AI generated (Primary ${primaryCount} · Fallback ${fallbackCount})`
+      : `${totalGenerated} generated`
+
   return (
     <section
       aria-label="AI ball-by-ball commentary"
@@ -59,9 +83,24 @@ export function AICommentary({
       <div className="section-header">
         <h2>AI Commentary</h2>
         <span className="section-meta">
-          {commentary.filter((c) => c.status === 'completed').length} generated
+          {aiStatus
+            ? `${getAIStatusLabel(aiStatus)} · `
+            : ''}
+          {countSummary}
         </span>
       </div>
+
+      {aiStatus && aiStatus.available && aiStatus.activeCredential === 'Commentary Fallback' && matchStatus === 'live' && (
+        <p className="empty-inline" role="status">
+          Primary quota limited &mdash; Commentary Fallback is active.
+        </p>
+      )}
+
+      {aiStatus && !aiStatus.available && matchStatus === 'live' && (
+        <p className="empty-inline" role="status">
+          {aiStatus.message || 'Local AI service is unavailable.'} Live scores and ball feed continue normally.
+        </p>
+      )}
 
       {isLoading ? (
         <p className="empty-inline" role="status">
@@ -103,14 +142,29 @@ export function AICommentary({
                 </div>
                 <div className="ai-commentary-body">
                   {entry?.status === 'completed' && entry.text ? (
-                    <p className="ai-commentary-text">{entry.text}</p>
+                    <p className="ai-commentary-text">
+                      {entry.text}
+                      {entry.credentialLabel === 'Commentary Fallback' ? (
+                        <span className="section-meta"> (Fallback AI)</span>
+                      ) : null}
+                    </p>
+                  ) : entry?.status === 'failed' && entry.fallbackText ? (
+                    <p className="ai-commentary-muted">
+                      {entry.fallbackText}
+                    </p>
                   ) : entry?.status === 'failed' ? (
                     <p className="ai-commentary-muted">
                       AI commentary is temporarily unavailable for this ball.
                     </p>
-                  ) : (
+                  ) : matchStatus === 'live' &&
+                    seq >= latestBallSeq - 2 &&
+                    (!aiStatus || aiStatus.available) ? (
                     <p className="ai-commentary-pending" role="status">
                       Generating AI commentary...
+                    </p>
+                  ) : (
+                    <p className="ai-commentary-muted">
+                      AI commentary was not completed for this ball.
                     </p>
                   )}
                 </div>

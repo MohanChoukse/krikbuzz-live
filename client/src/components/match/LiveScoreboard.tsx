@@ -26,18 +26,26 @@ export function LiveScoreboard({ match }: LiveScoreboardProps) {
         <span className="scoreboard-innings-tag">
           {match.status === 'completed'
             ? 'Match Completed'
-            : `Innings ${match.currentInnings} · vs ${match.bowlingTeam}`}
+            : `${
+                match.continuousCycles || (match.cycleNumber ?? 1) > 1
+                  ? `Cycle ${match.cycleNumber ?? 1} · `
+                  : ''
+              }Innings ${match.currentInnings} · vs ${match.bowlingTeam}`}
           {match.currentInnings === 2 && match.target
             ? ` · Target ${match.target}`
             : ''}
         </span>
       </div>
 
-      {match.status === 'completed' && match.result && (
+      {match.status === 'completed' && match.result ? (
         <p className="scoreboard-result-banner" role="status">
           {match.result}
         </p>
-      )}
+      ) : match.lastCompletedCycleResult ? (
+        <p className="scoreboard-result-banner" role="status">
+          Previous &mdash; {match.lastCompletedCycleResult}
+        </p>
+      ) : null}
 
       <div className="scoreboard-main-row">
         <div

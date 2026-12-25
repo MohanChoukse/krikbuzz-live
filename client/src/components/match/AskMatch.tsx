@@ -1,7 +1,8 @@
 import { useState, type FormEvent } from 'react'
 import { Link } from 'react-router-dom'
-import { askMatchQuestion } from '../../lib/aiApi'
+import { askMatchQuestion, getAIStatusLabel } from '../../lib/aiApi'
 import { ApiError } from '../../lib/api'
+import type { AIProviderStatus } from '../../types/match'
 
 const MAX_QUESTION_LENGTH = 300
 const EXAMPLE_QUESTIONS = [
@@ -20,9 +21,10 @@ interface QAPair {
 interface AskMatchProps {
   matchId: string
   isAuthenticated: boolean
+  aiStatus?: AIProviderStatus | null
 }
 
-export function AskMatch({ matchId, isAuthenticated }: AskMatchProps) {
+export function AskMatch({ matchId, isAuthenticated, aiStatus }: AskMatchProps) {
   const [question, setQuestion] = useState('')
   const [lastFailedQuestion, setLastFailedQuestion] = useState<string | null>(
     null,
@@ -95,7 +97,13 @@ export function AskMatch({ matchId, isAuthenticated }: AskMatchProps) {
     >
       <div className="section-header">
         <h2>Ask the Match</h2>
-        <span className="section-meta">Grounded in live stats</span>
+        <span className="section-meta">
+          {aiStatus
+            ? aiStatus.available
+              ? `${getAIStatusLabel(aiStatus)} · grounded`
+              : getAIStatusLabel(aiStatus)
+            : 'Grounded in live stats'}
+        </span>
       </div>
 
       {history.length === 0 ? (

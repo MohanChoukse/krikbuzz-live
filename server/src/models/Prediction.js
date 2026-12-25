@@ -23,6 +23,15 @@ const predictionSchema = new mongoose.Schema(
       minlength: 1,
       maxlength: 100,
     },
+    cycleNumber: {
+      type: Number,
+      default: 1,
+      min: 1,
+      validate: {
+        validator: Number.isInteger,
+        message: "cycleNumber must be a positive integer.",
+      },
+    },
     innings: {
       type: Number,
       required: true,
@@ -84,16 +93,32 @@ const predictionSchema = new mongoose.Schema(
   },
 );
 
-// Prevent duplicate predictions for the same user, match, innings, and over even under concurrency.
+// Prevent duplicate predictions for the same user, match, cycle, innings, and over even under concurrency.
 predictionSchema.index(
-  { matchId: 1, userId: 1, innings: 1, over: 1 },
+  { matchId: 1, cycleNumber: 1, userId: 1, innings: 1, over: 1 },
   { unique: true },
 );
-predictionSchema.index({ matchId: 1, innings: 1, over: 1, scored: 1 });
+predictionSchema.index({ matchId: 1, cycleNumber: 1, innings: 1, over: 1, scored: 1 });
 predictionSchema.index({ matchId: 1, userId: 1 });
 
 const Prediction =
   mongoose.models.Prediction || mongoose.model("Prediction", predictionSchema);
 
+const LEGACY_UNIQUE_INDEX_NAME = "matchId_1_userId_1_innings_1_over_1";
+
+/**
+ * Safely drops the pre-cycle unique index (if present) and creates the
+ * cycle-aware unique index without deleting or modifying any Prediction documents.
+ */
+async function ensurePredictionCycleIndex() {
+  const indexes = await Prediction.collection.indexes().catch(() => []);
+  const hasLegacy = indexes.some((idx) => idx.name === LEGACY_UNIQUE_INDEX_NAME);
+  if (hasLegacy) {
+    await Prediction.collection.dropIndex(LEGACY_UNIQUE_INDEX_NAME).catch(() => {});
+  }
+  await Prediction.init();
+}
+
 module.exports = Prediction;
 module.exports.PREDICTION_BUCKETS = PREDICTION_BUCKETS;
+module.exports.ensurePredictionCycleIndex = ensurePredictionCycleIndex;

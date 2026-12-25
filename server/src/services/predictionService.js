@@ -3,6 +3,7 @@ const Match = require("../models/Match");
 const Prediction = require("../models/Prediction");
 const { PREDICTION_BUCKETS } = require("../models/Prediction");
 const { BALLS_PER_OVER, calculateInningsScore } = require("./scoringService");
+const { getCycleQuery } = require("./matchService");
 
 const BUCKET_INDEX = {
   "0-5": 0,
@@ -59,6 +60,7 @@ function formatPredictionDTO(doc) {
   return {
     id: doc._id ? doc._id.toString() : undefined,
     matchId: doc.matchId,
+    cycleNumber: doc.cycleNumber ?? 1,
     userId: doc.userId ? doc.userId.toString() : undefined,
     username: doc.username,
     innings: doc.innings,
@@ -87,13 +89,27 @@ function createHttpError(statusCode, message, code) {
  * Validates and persists a fan's prediction for an upcoming (not-yet-started) over.
  * Over values are 0-based to match Ball.over and scoringService.calculateOverAndBall.
  */
-async function submitPrediction({ matchId, user, innings, over, bucket }) {
+async function submitPrediction({
+  matchId,
+  user,
+  innings,
+  over,
+  bucket,
+  cycleNumber,
+}) {
   if (!Number.isInteger(innings) || innings < 1) {
     throw createHttpError(400, "Innings must be a positive integer.");
   }
 
   if (!Number.isInteger(over) || over < 0) {
     throw createHttpError(400, "Over must be a non-negative integer.");
+  }
+
+  if (
+    cycleNumber !== undefined &&
+    (!Number.isInteger(cycleNumber) || cycleNumber < 1)
+  ) {
+    throw createHttpError(400, "Cycle number must be a positive integer.", "INVALID_CYCLE");
   }
 
   if (typeof bucket !== "string" || !PREDICTION_BUCKETS.includes(bucket)) {
@@ -113,6 +129,23 @@ async function submitPrediction({ matchId, user, innings, over, bucket }) {
       409,
       "Predictions are closed because this match has completed.",
       "MATCH_COMPLETED",
+    );
+  }
+
+  const activeCycle = match.cycleNumber ?? 1;
+  const targetCycle = cycleNumber ?? activeCycle;
+  if (targetCycle < activeCycle) {
+    throw createHttpError(
+      409,
+      `Predictions for cycle ${targetCycle} are closed because cycle ${activeCycle} is now active.`,
+      "CYCLE_COMPLETED",
+    );
+  }
+  if (targetCycle > activeCycle) {
+    throw createHttpError(
+      400,
+      `Cannot submit prediction for future cycle ${targetCycle}. Active cycle is ${activeCycle}.`,
+      "INVALID_CYCLE",
     );
   }
 
@@ -143,12 +176,14 @@ async function submitPrediction({ matchId, user, innings, over, bucket }) {
     );
   }
 
+  const cycleFilter = getCycleQuery(targetCycle);
+
   // Check innings progress & whether ANY delivery (including wide/no-ball) has started this over.
   const [inningsBalls, overAlreadyStarted] = await Promise.all([
-    Ball.find({ matchId, innings })
+    Ball.find({ matchId, innings, ...cycleFilter })
       .select("innings seq runs extras extraType wicket legalDelivery totalRuns")
       .lean(),
-    Ball.exists({ matchId, innings, over }),
+    Ball.exists({ matchId, innings, over, ...cycleFilter }),
   ]);
 
   const inningsScore = calculateInningsScore(inningsBalls, innings);
@@ -164,6 +199,7 @@ async function submitPrediction({ matchId, user, innings, over, bucket }) {
   try {
     const created = await Prediction.create({
       matchId,
+      cycleNumber: targetCycle,
       userId: user.id,
       username: user.name,
       innings,
@@ -184,11 +220,14 @@ async function submitPrediction({ matchId, user, innings, over, bucket }) {
 }
 
 /**
- * Scores all unscored predictions for a completed over.
+ * Scores all unscored predictions for a completed over within a specific cycle.
  * Idempotent: atomic `{ scored: false }` update prevents double-awarding points.
  */
-async function scoreCompletedOver(matchId, innings, over) {
-  const overBalls = await Ball.find({ matchId, innings, over })
+async function scoreCompletedOver(matchId, innings, over, cycleNumber = 1) {
+  const safeCycle = Number.isInteger(cycleNumber) && cycleNumber >= 1 ? cycleNumber : 1;
+  const cycleFilter = getCycleQuery(safeCycle);
+
+  const overBalls = await Ball.find({ matchId, innings, over, ...cycleFilter })
     .sort({ seq: 1 })
     .select("innings seq runs extras extraType wicket legalDelivery totalRuns")
     .lean();
@@ -201,6 +240,7 @@ async function scoreCompletedOver(matchId, innings, over) {
       legalBalls: summary.legalBalls,
       totalRuns: summary.totalRuns,
       actualBucket: null,
+      cycleNumber: safeCycle,
     };
   }
 
@@ -208,6 +248,7 @@ async function scoreCompletedOver(matchId, innings, over) {
     matchId,
     innings,
     over,
+    ...cycleFilter,
     scored: false,
   }).lean();
 
@@ -218,6 +259,7 @@ async function scoreCompletedOver(matchId, innings, over) {
       legalBalls: summary.legalBalls,
       totalRuns: summary.totalRuns,
       actualBucket: summary.bucket,
+      cycleNumber: safeCycle,
     };
   }
 
@@ -255,12 +297,17 @@ async function scoreCompletedOver(matchId, innings, over) {
     legalBalls: summary.legalBalls,
     totalRuns: summary.totalRuns,
     actualBucket: summary.bucket,
+    cycleNumber: safeCycle,
   };
 }
 
-async function getUserPredictionsForMatch(matchId, userId) {
-  const rows = await Prediction.find({ matchId, userId })
-    .sort({ innings: -1, over: -1 })
+async function getUserPredictionsForMatch(matchId, userId, cycleNumber = null) {
+  const filter = { matchId, userId };
+  if (Number.isInteger(cycleNumber) && cycleNumber >= 1) {
+    Object.assign(filter, getCycleQuery(cycleNumber));
+  }
+  const rows = await Prediction.find(filter)
+    .sort({ cycleNumber: -1, innings: -1, over: -1 })
     .limit(100)
     .lean();
 
@@ -269,18 +316,37 @@ async function getUserPredictionsForMatch(matchId, userId) {
 
 /**
  * Calculates match-specific leaderboard from persisted Prediction records.
+ * Sums across all cycles by default (or a single cycle when `cycleNumber` is provided).
  * Never exposes private user fields (email, passwordHash, JWT, role).
  */
-async function getMatchLeaderboard(matchId, { limit = 50 } = {}) {
+async function getMatchLeaderboard(matchId, { limit = 50, cycleNumber = null } = {}) {
+  const matchFilter = { matchId };
+  if (Number.isInteger(cycleNumber) && cycleNumber >= 1) {
+    Object.assign(matchFilter, getCycleQuery(cycleNumber));
+  }
+
   const aggregated = await Prediction.aggregate([
-    { $match: { matchId } },
+    { $match: matchFilter },
     { $sort: { createdAt: 1 } },
     {
       $group: {
         _id: "$userId",
         username: { $last: "$username" },
-        totalPoints: { $sum: "$pointsAwarded" },
-        correctPredictions: { $sum: { $cond: ["$isExact", 1, 0] } },
+        totalPoints: {
+          $sum: { $cond: [{ $eq: ["$scored", true] }, "$pointsAwarded", 0] },
+        },
+        correctPredictions: {
+          $sum: {
+            $cond: [
+              { $and: [{ $eq: ["$scored", true] }, { $eq: ["$isExact", true] }] },
+              1,
+              0,
+            ],
+          },
+        },
+        scoredPredictions: {
+          $sum: { $cond: [{ $eq: ["$scored", true] }, 1, 0] },
+        },
         totalPredictions: { $sum: 1 },
       },
     },
@@ -300,6 +366,7 @@ async function getMatchLeaderboard(matchId, { limit = 50 } = {}) {
         username: 1,
         totalPoints: 1,
         correctPredictions: 1,
+        scoredPredictions: 1,
         totalPredictions: 1,
       },
     },
@@ -311,6 +378,7 @@ async function getMatchLeaderboard(matchId, { limit = 50 } = {}) {
     username: entry.username,
     totalPoints: entry.totalPoints,
     correctPredictions: entry.correctPredictions,
+    scoredPredictions: entry.scoredPredictions,
     totalPredictions: entry.totalPredictions,
   }));
 }
@@ -322,7 +390,15 @@ async function getMatchLeaderboard(matchId, { limit = 50 } = {}) {
 async function scorePendingCompletedOvers(matchId) {
   const pendingOvers = await Prediction.aggregate([
     { $match: { matchId, scored: false } },
-    { $group: { _id: { innings: "$innings", over: "$over" } } },
+    {
+      $group: {
+        _id: {
+          cycleNumber: { $ifNull: ["$cycleNumber", 1] },
+          innings: "$innings",
+          over: "$over",
+        },
+      },
+    },
   ]);
 
   let totalScored = 0;
@@ -331,6 +407,7 @@ async function scorePendingCompletedOvers(matchId) {
       matchId,
       group._id.innings,
       group._id.over,
+      group._id.cycleNumber,
     );
     totalScored += result.scoredCount;
   }

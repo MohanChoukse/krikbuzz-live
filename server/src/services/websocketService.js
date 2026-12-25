@@ -58,6 +58,9 @@ function formatMatchSnapshot(match) {
   return {
     matchId: match.matchId,
     status: match.status,
+    continuousCycles: Boolean(match.continuousCycles),
+    cycleNumber: match.cycleNumber ?? 1,
+    lastCompletedCycleResult: match.lastCompletedCycleResult ?? null,
     maxInnings: match.maxInnings ?? 2,
     maxOvers: match.maxOvers ?? 20,
     currentInnings: match.currentInnings,
@@ -90,6 +93,7 @@ function formatBallEvent(ball, matchSnapshot = undefined) {
     type: "ball",
     seq: ball.seq,
     matchId: ball.matchId,
+    cycleNumber: ball.cycleNumber ?? 1,
     innings: ball.innings,
     over: ball.over,
     ball: ball.ball,

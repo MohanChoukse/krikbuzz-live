@@ -12,7 +12,7 @@ import { MatchHeader } from '../components/match/MatchHeader'
 import { OverPredictionCard } from '../components/match/OverPredictionCard'
 import { RecentBalls } from '../components/match/RecentBalls'
 import { useMatchWebSocket } from '../hooks/useMatchWebSocket'
-import { fetchCommentary } from '../lib/aiApi'
+import { fetchAIStatus, fetchCommentary } from '../lib/aiApi'
 import { ApiError } from '../lib/api'
 import {
   fetchChatMessages,
@@ -26,11 +26,14 @@ import {
 } from '../lib/matchesApi'
 import '../styles/matchCentre.css'
 import type {
+  AIProviderStatus,
+  AIStatusModule,
   AuxiliaryWebSocketEvent,
   BallRecord,
   BallWebSocketEvent,
   ChatMessageRecord,
   CommentaryRecord,
+  CommentaryStats,
   LeaderboardEntry,
   MatchDetails,
   PredictionRecord,
@@ -38,6 +41,12 @@ import type {
 
 const INITIAL_BALL_LIMIT = 200
 const MAX_RECOVERY_PAGES = 10
+const AI_STATUS_MODULES: AIStatusModule[] = [
+  'commentary',
+  'ask_match',
+  'chat_moderation',
+  'match_summary',
+]
 
 async function fetchAllBallsSince(
   matchId: string,
@@ -88,19 +97,59 @@ export function MatchCentrePage() {
 
   const [myPredictions, setMyPredictions] = useState<PredictionRecord[]>([])
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([])
+  const [leaderboardScope, setLeaderboardScope] = useState<'current' | 'all'>(
+    'current',
+  )
   const [isLeaderboardLoading, setIsLeaderboardLoading] = useState(true)
   const [leaderboardError, setLeaderboardError] = useState<string | null>(null)
+  const [aiStatuses, setAiStatuses] = useState<
+    Partial<Record<AIStatusModule, AIProviderStatus | null>>
+  >({})
 
   const [commentary, setCommentary] = useState<CommentaryRecord[]>([])
+  const [commentaryStats, setCommentaryStats] =
+    useState<CommentaryStats | null>(null)
   const [isCommentaryLoading, setIsCommentaryLoading] = useState(true)
   const [commentaryError, setCommentaryError] = useState<string | null>(null)
 
   const activeMatchIdRef = useRef(matchId)
   const lastSeqRef = useRef(0)
   const matchRefreshTimerRef = useRef<number | null>(null)
+  const hasLoadedLeaderboardRef = useRef(false)
+  const activeCycleNumberRef = useRef<number | null>(null)
+  const leaderboardScopeRef = useRef<'current' | 'all'>('current')
+  const isContinuousMatchRef = useRef(false)
 
   const upsertCommentary = useCallback((incoming: CommentaryRecord) => {
     setCommentary((prev) => {
+      const existing = prev.find((item) => item.seq === incoming.seq)
+      if (
+        incoming.status === 'completed' &&
+        !incoming.isFallback &&
+        existing?.status !== 'completed'
+      ) {
+        setCommentaryStats((statsPrev) => {
+          if (!statsPrev) return statsPrev
+          const isFallbackCred =
+            incoming.credentialLabel === 'Commentary Fallback'
+          return {
+            ...statsPrev,
+            completedCount: statsPrev.completedCount + 1,
+            primaryCount: isFallbackCred
+              ? statsPrev.primaryCount
+              : statsPrev.primaryCount + 1,
+            fallbackCount: isFallbackCred
+              ? statsPrev.fallbackCount + 1
+              : statsPrev.fallbackCount,
+          }
+        })
+      } else if (incoming.isFallback && !existing?.isFallback) {
+        setCommentaryStats((statsPrev) =>
+          statsPrev
+            ? { ...statsPrev, ruleBasedCount: statsPrev.ruleBasedCount + 1 }
+            : statsPrev,
+        )
+      }
       const filtered = prev.filter((item) => item.seq !== incoming.seq)
       const next = [incoming, ...filtered].sort((a, b) => b.seq - a.seq)
       return next.length > 100 ? next.slice(0, 100) : next
@@ -117,6 +166,9 @@ export function MatchCentrePage() {
       })
       if (activeMatchIdRef.current !== targetMatchId) return
       setCommentary(response.commentary)
+      if (response.stats) {
+        setCommentaryStats(response.stats)
+      }
     } catch (caught) {
       if (activeMatchIdRef.current !== targetMatchId) return
       setCommentaryError(
@@ -158,26 +210,53 @@ export function MatchCentrePage() {
     }
   }, [])
 
-  const loadLeaderboard = useCallback(async (targetMatchId: string) => {
-    setIsLeaderboardLoading(true)
-    setLeaderboardError(null)
-    try {
-      const response = await fetchLeaderboard(targetMatchId, 50)
-      if (activeMatchIdRef.current !== targetMatchId) return
-      setLeaderboard(response.leaderboard)
-    } catch (caught) {
-      if (activeMatchIdRef.current !== targetMatchId) return
-      setLeaderboardError(
-        caught instanceof Error
-          ? caught.message
-          : 'Unable to load leaderboard.',
-      )
-    } finally {
-      if (activeMatchIdRef.current === targetMatchId) {
-        setIsLeaderboardLoading(false)
+  const loadLeaderboard = useCallback(
+    async (
+      targetMatchId: string,
+      {
+        silent = false,
+        scopeOverride,
+        cycleOverride,
+      }: {
+        silent?: boolean
+        scopeOverride?: 'current' | 'all'
+        cycleOverride?: number | null
+      } = {},
+    ) => {
+      if (!silent || !hasLoadedLeaderboardRef.current) {
+        setIsLeaderboardLoading(true)
       }
-    }
-  }, [])
+      setLeaderboardError(null)
+      const effectiveScope = scopeOverride ?? leaderboardScopeRef.current
+      const effectiveCycle =
+        cycleOverride !== undefined ? cycleOverride : activeCycleNumberRef.current
+      const filterCycle =
+        effectiveScope === 'current' &&
+        (isContinuousMatchRef.current || (effectiveCycle ?? 1) > 1) &&
+        effectiveCycle &&
+        effectiveCycle >= 1
+          ? effectiveCycle
+          : undefined
+      try {
+        const response = await fetchLeaderboard(targetMatchId, 50, filterCycle)
+        if (activeMatchIdRef.current !== targetMatchId) return
+        setLeaderboard(response.leaderboard)
+        hasLoadedLeaderboardRef.current = true
+      } catch (caught) {
+        if (activeMatchIdRef.current !== targetMatchId) return
+        setLeaderboardError(
+          caught instanceof Error
+            ? caught.message
+            : 'Unable to load leaderboard.',
+        )
+      } finally {
+        if (activeMatchIdRef.current === targetMatchId) {
+          setIsLeaderboardLoading(false)
+        }
+      }
+    },
+    [],
+  )
 
   const loadMyPredictions = useCallback(
     async (targetMatchId: string) => {
@@ -257,7 +336,23 @@ export function MatchCentrePage() {
           : Math.max(lastSeqRef.current, highestIncomingSeq)
         const latestSeq = Math.max(latestBallSeq, matchResponse.match.lastSeq)
 
+        isContinuousMatchRef.current = Boolean(
+          matchResponse.match.continuousCycles,
+        )
+        activeCycleNumberRef.current = matchResponse.match.cycleNumber ?? 1
         setMatch(matchResponse.match)
+        if (
+          initial &&
+          leaderboardScopeRef.current === 'current' &&
+          (matchResponse.match.continuousCycles ||
+            (matchResponse.match.cycleNumber ?? 1) > 1)
+        ) {
+          void loadLeaderboard(requestedMatchId, {
+            silent: true,
+            scopeOverride: 'current',
+            cycleOverride: matchResponse.match.cycleNumber ?? 1,
+          })
+        }
         setBalls((prev) => {
           const next = initial
             ? mergeBallsBySeq([], incomingBalls)
@@ -308,7 +403,7 @@ export function MatchCentrePage() {
         }
       }
     },
-    [matchId],
+    [loadLeaderboard, matchId],
   )
 
   const handleBallEvent = useCallback(
@@ -332,6 +427,12 @@ export function MatchCentrePage() {
       })
 
       if (matchSnapshot) {
+        isContinuousMatchRef.current = Boolean(
+          matchSnapshot.continuousCycles ?? isContinuousMatchRef.current,
+        )
+        if (matchSnapshot.cycleNumber !== undefined) {
+          activeCycleNumberRef.current = matchSnapshot.cycleNumber
+        }
         setMatch((prev) => {
           if (!prev) {
             return null
@@ -342,6 +443,18 @@ export function MatchCentrePage() {
           return {
             ...prev,
             status: matchSnapshot.status,
+            continuousCycles:
+              matchSnapshot.continuousCycles !== undefined
+                ? matchSnapshot.continuousCycles
+                : prev.continuousCycles,
+            cycleNumber:
+              matchSnapshot.cycleNumber !== undefined
+                ? matchSnapshot.cycleNumber
+                : prev.cycleNumber,
+            lastCompletedCycleResult:
+              matchSnapshot.lastCompletedCycleResult !== undefined
+                ? matchSnapshot.lastCompletedCycleResult
+                : prev.lastCompletedCycleResult,
             maxInnings: matchSnapshot.maxInnings ?? prev.maxInnings,
             maxOvers: matchSnapshot.maxOvers ?? prev.maxOvers,
             currentInnings: matchSnapshot.currentInnings,
@@ -406,28 +519,49 @@ export function MatchCentrePage() {
       if (event.type === 'chat_message') {
         appendChatMessage(event.message)
       } else if (event.type === 'leaderboard_updated') {
-        void loadLeaderboard(event.matchId)
+        void loadLeaderboard(event.matchId, { silent: true })
         if (user) {
           void loadMyPredictions(event.matchId)
         }
       } else if (event.type === 'commentary') {
         upsertCommentary({
           matchId: event.matchId,
+          cycleNumber: event.cycleNumber,
           seq: event.seq,
           innings: event.innings,
           over: event.over,
           ball: event.ball,
           text: event.text,
+          ...(event.fallbackText ? { fallbackText: event.fallbackText } : {}),
+          ...(typeof event.isFallback === 'boolean'
+            ? { isFallback: event.isFallback }
+            : {}),
+          ...(event.credentialLabel !== undefined
+            ? { credentialLabel: event.credentialLabel }
+            : {}),
           status: event.status,
           errorCode: event.errorCode ?? null,
           generatedAt: event.generatedAt,
         })
+      } else if (event.type === 'cycle_started') {
+        // Refresh active cycle snapshot, predictions, and leaderboard without resetting WS or sequence.
+        activeCycleNumberRef.current = event.cycleNumber
+        isContinuousMatchRef.current = true
+        scheduleMatchSummaryRefresh(event.matchId)
+        void loadLeaderboard(event.matchId, {
+          silent: true,
+          cycleOverride: event.cycleNumber,
+        })
+        if (user) {
+          void loadMyPredictions(event.matchId)
+        }
       }
     },
     [
       appendChatMessage,
       loadLeaderboard,
       loadMyPredictions,
+      scheduleMatchSummaryRefresh,
       upsertCommentary,
       user,
     ],
@@ -452,10 +586,27 @@ export function MatchCentrePage() {
   useEffect(() => {
     activeMatchIdRef.current = matchId
     lastSeqRef.current = 0
+    hasLoadedLeaderboardRef.current = false
+    activeCycleNumberRef.current = null
+    isContinuousMatchRef.current = false
 
     let cancelled = false
     const run = async () => {
       if (cancelled) return
+      void Promise.all(
+        AI_STATUS_MODULES.map(async (moduleName) => {
+          try {
+            const response = await fetchAIStatus(moduleName)
+            return [moduleName, response.ai] as const
+          } catch {
+            return [moduleName, null] as const
+          }
+        }),
+      ).then((entries) => {
+        if (!cancelled) {
+          setAiStatuses(Object.fromEntries(entries))
+        }
+      })
       await Promise.all([
         initialLoadRef.current({ initial: true }),
         loadChat(matchId),
@@ -571,8 +722,10 @@ export function MatchCentrePage() {
 
             <div className="community-grid">
               <AICommentary
+                aiStatus={aiStatuses.commentary}
                 balls={balls}
                 commentary={commentary}
+                commentaryStats={commentaryStats}
                 error={commentaryError}
                 isLoading={isCommentaryLoading}
                 matchStatus={match.status}
@@ -581,6 +734,7 @@ export function MatchCentrePage() {
                 }}
               />
               <AskMatch
+                aiStatus={aiStatuses.ask_match}
                 isAuthenticated={Boolean(user)}
                 matchId={match.matchId}
               />
@@ -588,6 +742,7 @@ export function MatchCentrePage() {
 
             <div className="community-grid">
               <FanChat
+                aiStatus={aiStatuses.chat_moderation}
                 isAuthenticated={Boolean(user)}
                 isLoading={isChatLoading}
                 loadError={chatError}
@@ -612,6 +767,8 @@ export function MatchCentrePage() {
                       ...prev.filter(
                         (p) =>
                           !(
+                            (p.cycleNumber ?? 1) ===
+                              (prediction.cycleNumber ?? 1) &&
                             p.innings === prediction.innings &&
                             p.over === prediction.over
                           ),
@@ -623,12 +780,26 @@ export function MatchCentrePage() {
 
                 <LeaderboardCard
                   currentUserId={user?.id}
+                  cycleNumber={match.cycleNumber ?? 1}
                   entries={leaderboard}
                   error={leaderboardError}
                   isLoading={isLeaderboardLoading}
                   onRetry={() => {
                     void loadLeaderboard(match.matchId)
                   }}
+                  onScopeChange={(nextScope) => {
+                    leaderboardScopeRef.current = nextScope
+                    setLeaderboardScope(nextScope)
+                    void loadLeaderboard(match.matchId, {
+                      scopeOverride: nextScope,
+                      cycleOverride: match.cycleNumber ?? 1,
+                    })
+                  }}
+                  scope={leaderboardScope}
+                  showCycleToggle={
+                    Boolean(match.continuousCycles) ||
+                    (match.cycleNumber ?? 1) > 1
+                  }
                 />
               </div>
             </div>

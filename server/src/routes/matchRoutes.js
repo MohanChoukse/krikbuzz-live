@@ -1,5 +1,10 @@
 const express = require("express");
-const { askMatch, getCommentary } = require("../controllers/aiController");
+const {
+  askMatch,
+  generateSummary,
+  getCommentary,
+  getSummaries,
+} = require("../controllers/aiController");
 const {
   createPrediction,
   getChatMessages,
@@ -63,5 +68,13 @@ router.get("/:id/leaderboard", getLeaderboard);
 
 router.get("/:id/commentary", getCommentary);
 router.post("/:id/ask", requireSameOrigin, authenticateToken, askMatch);
+router.get("/:id/summaries", getSummaries);
+router.post(
+  "/:id/summaries/generate",
+  requireSameOrigin,
+  authenticateToken,
+  requireRole("admin"),
+  generateSummary,
+);
 
 module.exports = router;

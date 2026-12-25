@@ -311,15 +311,35 @@ test('parseAuxiliaryEventMessage validates chat_message and leaderboard_updated 
     JSON.stringify({
       type: 'commentary',
       matchId: 'demo',
+      cycleNumber: 2,
       seq: 12,
       innings: 1,
       over: 1,
       ball: 6,
       text: 'Cracking shot through extra cover for four!',
+      credentialLabel: 'Commentary Fallback',
       status: 'completed',
       generatedAt: '2026-12-24T09:20:00.000Z',
     }),
     'demo',
   )
   assert.equal(commentaryEvent?.type, 'commentary')
+  assert.equal(commentaryEvent?.cycleNumber, 2)
+  assert.equal(commentaryEvent?.credentialLabel, 'Commentary Fallback')
+
+  const cycleEvent = parseAuxiliaryEventMessage(
+    JSON.stringify({
+      type: 'cycle_started',
+      matchId: 'demo',
+      previousCycleNumber: 1,
+      cycleNumber: 2,
+      previousCycleResult: 'Match tied.',
+      seq: 25,
+    }),
+    'demo',
+  )
+  assert.equal(cycleEvent?.type, 'cycle_started')
+  assert.equal(cycleEvent?.cycleNumber, 2)
+  assert.equal(cycleEvent?.previousCycleNumber, 1)
+  assert.equal(cycleEvent?.previousCycleResult, 'Match tied.')
 })

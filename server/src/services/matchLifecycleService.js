@@ -22,6 +22,9 @@ function isMatchEligibleForSimulation(match) {
   if (!match || match.status !== "live") {
     return false;
   }
+  if (match.continuousCycles === true) {
+    return true;
+  }
   const maxInnings = match.maxInnings ?? MAX_INNINGS;
   return match.currentInnings >= 1 && match.currentInnings <= maxInnings;
 }
@@ -55,7 +58,10 @@ function createMatchLifecycleService({
     }
 
     const maxInnings = match.maxInnings ?? MAX_INNINGS;
-    if (match.status === "completed" || match.currentInnings > maxInnings) {
+    const isCompletedFiniteMatch =
+      !match.continuousCycles &&
+      (match.status === "completed" || match.currentInnings > maxInnings);
+    if (isCompletedFiniteMatch || (match.continuousCycles && match.status === "completed")) {
       throw createLifecycleError(
         409,
         "MATCH_COMPLETED",

@@ -62,6 +62,9 @@ const DEMO_MATCH_TEMPLATE = {
     },
   },
   status: "live",
+  continuousCycles: false,
+  cycleNumber: 1,
+  lastCompletedCycleResult: null,
   maxInnings: MAX_INNINGS,
   maxOvers: MAX_OVERS_PER_INNINGS,
   currentInnings: 1,
@@ -123,11 +126,26 @@ function pickNextBatter(battingTeam, wicketsCount, nonStriker) {
   return candidate;
 }
 
+function getCycleQuery(cycleNumber = 1) {
+  const safeCycle = Number.isInteger(cycleNumber) && cycleNumber >= 1 ? cycleNumber : 1;
+  if (safeCycle === 1) {
+    return {
+      $or: [
+        { cycleNumber: 1 },
+        { cycleNumber: { $exists: false } },
+        { cycleNumber: null },
+      ],
+    };
+  }
+  return { cycleNumber: safeCycle };
+}
+
 function formatBallDTO(ball) {
   return {
     id: ball._id ? ball._id.toString() : undefined,
     matchId: ball.matchId,
     seq: ball.seq,
+    cycleNumber: ball.cycleNumber ?? 1,
     innings: ball.innings,
     over: ball.over,
     ball: ball.ball,
@@ -162,6 +180,9 @@ function formatMatchDTO(match, calculatedScore) {
       },
     },
     status: match.status,
+    continuousCycles: Boolean(match.continuousCycles),
+    cycleNumber: match.cycleNumber ?? 1,
+    lastCompletedCycleResult: match.lastCompletedCycleResult ?? null,
     maxInnings: match.maxInnings ?? MAX_INNINGS,
     maxOvers: match.maxOvers ?? MAX_OVERS_PER_INNINGS,
     currentInnings: match.currentInnings,
@@ -248,7 +269,12 @@ async function ensureDemoMatch() {
   try {
     match = await Match.findOneAndUpdate(
       { matchId: DEMO_MATCH_ID },
-      { $setOnInsert: DEMO_MATCH_TEMPLATE },
+      {
+        $setOnInsert: {
+          ...DEMO_MATCH_TEMPLATE,
+          continuousCycles: true,
+        },
+      },
       { upsert: true, returnDocument: "after" },
     );
   } catch (error) {
@@ -265,23 +291,58 @@ async function ensureDemoMatch() {
 
   const updates = {};
   const maxInnings = match.maxInnings ?? MAX_INNINGS;
-  if (match.currentInnings > maxInnings && match.status !== "completed") {
-    updates.status = "completed";
-    updates.result = match.result || LEGACY_COMPLETED_RESULT;
-  }
+  const needsContinuousUpgrade =
+    !match.continuousCycles &&
+    (match.status === "completed" || match.currentInnings > maxInnings);
 
-  if (floorSeq > (match.lastSeq || 0)) {
-    const score = await calculateCurrentScoreFromDB(
-      DEMO_MATCH_ID,
-      match.currentInnings,
-    );
-    updates.score = score.runs;
-    updates.wickets = score.wickets;
-    updates.legalBalls = score.legalBalls;
-    updates.currentOver = score.over;
-    updates.currentRunRate = score.runRate;
-    updates.extras = score.extras;
+  if (needsContinuousUpgrade) {
+    // Transition legacy/completed `demo` into a clean new T20 cycle WITHOUT
+    // deleting any historical balls, chat, predictions, or resetting lastSeq.
+    const nextCycle = (match.cycleNumber || 1) + 1;
+    const homeTeam = match.teams.home;
+    const awayTeam = match.teams.away;
+    updates.status = "live";
+    updates.continuousCycles = true;
+    updates.cycleNumber = nextCycle;
+    updates.lastCompletedCycleResult =
+      match.result || `Cycle ${match.cycleNumber || 1} archived safely.`;
+    updates.currentInnings = 1;
+    updates.firstInningsScore = null;
+    updates.target = null;
+    updates.result = null;
+    updates.score = 0;
+    updates.wickets = 0;
+    updates.legalBalls = 0;
+    updates.currentOver = "0.0";
+    updates.currentRunRate = 0;
+    updates.extras = { total: 0, wides: 0, noBalls: 0, byes: 0, legByes: 0 };
+    updates.battingTeam = homeTeam.name;
+    updates.bowlingTeam = awayTeam.name;
+    updates.currentBatsman = homeTeam.players[0] || "Opener 1";
+    updates.nonStriker = homeTeam.players[1] || "Opener 2";
+    updates.currentBowler = pickNextBowler(awayTeam, "", 0);
     updates.lastSeq = floorSeq;
+  } else {
+    if (!match.continuousCycles) {
+      updates.continuousCycles = true;
+    }
+    if (!match.cycleNumber) {
+      updates.cycleNumber = 1;
+    }
+    if (floorSeq > (match.lastSeq || 0)) {
+      const score = await calculateCurrentScoreFromDB(
+        DEMO_MATCH_ID,
+        match.currentInnings,
+        match.cycleNumber ?? 1,
+      );
+      updates.score = score.runs;
+      updates.wickets = score.wickets;
+      updates.legalBalls = score.legalBalls;
+      updates.currentOver = score.over;
+      updates.currentRunRate = score.runRate;
+      updates.extras = score.extras;
+      updates.lastSeq = floorSeq;
+    }
   }
 
   if (Object.keys(updates).length > 0) {
@@ -295,8 +356,12 @@ async function ensureDemoMatch() {
   return match;
 }
 
-async function calculateCurrentScoreFromDB(matchId, innings) {
-  const balls = await Ball.find({ matchId, innings })
+async function calculateCurrentScoreFromDB(matchId, innings, cycleNumber = 1) {
+  const balls = await Ball.find({
+    matchId,
+    innings,
+    ...getCycleQuery(cycleNumber),
+  })
     .sort({ seq: 1 })
     .select("innings seq runs extras extraType wicket legalDelivery totalRuns")
     .lean();
@@ -311,7 +376,11 @@ async function getMatchWithScore(matchId) {
   }
 
   const [score, latestSeq] = await Promise.all([
-    calculateCurrentScoreFromDB(matchId, match.currentInnings),
+    calculateCurrentScoreFromDB(
+      matchId,
+      match.currentInnings,
+      match.cycleNumber ?? 1,
+    ),
     getLatestPersistedSeq(matchId),
   ]);
 
@@ -325,7 +394,11 @@ async function listMatchesWithScores() {
   return Promise.all(
     matches.map(async (match) => {
       const [score, latestSeq] = await Promise.all([
-        calculateCurrentScoreFromDB(match.matchId, match.currentInnings),
+        calculateCurrentScoreFromDB(
+          match.matchId,
+          match.currentInnings,
+          match.cycleNumber ?? 1,
+        ),
         getLatestPersistedSeq(match.matchId),
       ]);
       const dto = formatMatchDTO(match, score);
@@ -363,6 +436,7 @@ async function createBallWithNextSeq(matchId, ballPayload) {
   const ball = await Ball.create({
     matchId,
     seq,
+    cycleNumber: ballPayload.cycleNumber ?? 1,
     innings: ballPayload.innings,
     over: ballPayload.over,
     ball: ballPayload.ball,
@@ -395,38 +469,66 @@ async function generateAndPersistNextBall(matchId, outcomeGenerator) {
   }
 
   const maxInnings = match.maxInnings ?? MAX_INNINGS;
+  const isContinuous = Boolean(match.continuousCycles);
 
   if (match.status === "completed") {
     throw createMatchCompletedError();
   }
 
+  let cycleNumber = match.cycleNumber ?? 1;
+  let lastCompletedCycleResult = match.lastCompletedCycleResult ?? null;
+  let cycleStartedInfo = null;
+
   // Safety guard against legacy matches already past maxInnings (never delete history).
   if (match.currentInnings > maxInnings) {
-    await Match.updateOne(
-      { matchId },
-      {
-        $set: {
-          status: "completed",
-          result: match.result || LEGACY_COMPLETED_RESULT,
+    if (isContinuous) {
+      const previousCycleNumber = cycleNumber;
+      const previousCycleResult =
+        match.result || `Cycle ${previousCycleNumber} archived safely.`;
+      cycleNumber += 1;
+      lastCompletedCycleResult = previousCycleResult;
+      cycleStartedInfo = {
+        previousCycleNumber,
+        cycleNumber,
+        previousCycleResult,
+      };
+    } else {
+      await Match.updateOne(
+        { matchId },
+        {
+          $set: {
+            status: "completed",
+            result: match.result || LEGACY_COMPLETED_RESULT,
+          },
         },
-      },
-    );
-    throw createMatchCompletedError(LEGACY_COMPLETED_RESULT);
+      );
+      throw createMatchCompletedError(LEGACY_COMPLETED_RESULT);
+    }
   }
 
-  let currentInnings = match.currentInnings;
-  let battingTeamName = match.battingTeam;
-  let bowlingTeamName = match.bowlingTeam;
-  let currentBatsman = match.currentBatsman;
-  let nonStriker = match.nonStriker;
-  let currentBowler = match.currentBowler;
-  let firstInningsScore = match.firstInningsScore ?? null;
-  let target = match.target ?? null;
+  let currentInnings = cycleStartedInfo ? 1 : match.currentInnings;
+  let battingTeamName = cycleStartedInfo ? match.teams.home.name : match.battingTeam;
+  let bowlingTeamName = cycleStartedInfo ? match.teams.away.name : match.bowlingTeam;
+  let currentBatsman = cycleStartedInfo
+    ? match.teams.home.players[0] || "Opener 1"
+    : match.currentBatsman;
+  let nonStriker = cycleStartedInfo
+    ? match.teams.home.players[1] || "Opener 2"
+    : match.nonStriker;
+  let currentBowler = cycleStartedInfo
+    ? pickNextBowler(match.teams.away, "", 0)
+    : match.currentBowler;
+  let firstInningsScore = cycleStartedInfo ? null : (match.firstInningsScore ?? null);
+  let target = cycleStartedInfo ? null : (match.target ?? null);
 
-  let scoreBefore = await calculateCurrentScoreFromDB(matchId, currentInnings);
+  let scoreBefore = await calculateCurrentScoreFromDB(
+    matchId,
+    currentInnings,
+    cycleNumber,
+  );
 
   // Check if current innings was already finished before this delivery.
-  if (isInningsFinished(scoreBefore, match, currentInnings, target)) {
+  if (!cycleStartedInfo && isInningsFinished(scoreBefore, match, currentInnings, target)) {
     if (currentInnings >= maxInnings) {
       const resultText = computeMatchResult({
         battingTeamName,
@@ -434,25 +536,56 @@ async function generateAndPersistNextBall(matchId, outcomeGenerator) {
         innings2Score: scoreBefore,
         target,
       });
-      await Match.updateOne(
-        { matchId },
-        { $set: { status: "completed", result: resultText } },
-      );
-      throw createMatchCompletedError(resultText);
-    }
 
-    // Transition from innings 1 -> innings 2 and set the chase target.
-    firstInningsScore = scoreBefore.runs;
-    target = firstInningsScore + 1;
-    currentInnings = 2;
-    const nextBattingTeam = getOpposingTeam(match, battingTeamName);
-    const nextBowlingTeam = getTeamByName(match, battingTeamName);
-    battingTeamName = nextBattingTeam.name;
-    bowlingTeamName = nextBowlingTeam.name;
-    currentBatsman = nextBattingTeam.players[0] || "Opener 1";
-    nonStriker = nextBattingTeam.players[1] || "Opener 2";
-    currentBowler = pickNextBowler(nextBowlingTeam, "", 0);
-    scoreBefore = await calculateCurrentScoreFromDB(matchId, currentInnings);
+      if (isContinuous) {
+        // Begin a brand-new T20 cycle under the exact same matchId while preserving seq & history.
+        const previousCycleNumber = cycleNumber;
+        const previousCycleResult = `Cycle ${previousCycleNumber}: ${resultText}`;
+        cycleNumber += 1;
+        lastCompletedCycleResult = previousCycleResult;
+        currentInnings = 1;
+        firstInningsScore = null;
+        target = null;
+        battingTeamName = match.teams.home.name;
+        bowlingTeamName = match.teams.away.name;
+        currentBatsman = match.teams.home.players[0] || "Opener 1";
+        nonStriker = match.teams.home.players[1] || "Opener 2";
+        currentBowler = pickNextBowler(match.teams.away, "", 0);
+        cycleStartedInfo = {
+          previousCycleNumber,
+          cycleNumber,
+          previousCycleResult,
+        };
+        scoreBefore = await calculateCurrentScoreFromDB(
+          matchId,
+          currentInnings,
+          cycleNumber,
+        );
+      } else {
+        await Match.updateOne(
+          { matchId },
+          { $set: { status: "completed", result: resultText } },
+        );
+        throw createMatchCompletedError(resultText);
+      }
+    } else {
+      // Transition from innings 1 -> innings 2 and set the chase target.
+      firstInningsScore = scoreBefore.runs;
+      target = firstInningsScore + 1;
+      currentInnings = 2;
+      const nextBattingTeam = getOpposingTeam(match, battingTeamName);
+      const nextBowlingTeam = getTeamByName(match, battingTeamName);
+      battingTeamName = nextBattingTeam.name;
+      bowlingTeamName = nextBowlingTeam.name;
+      currentBatsman = nextBattingTeam.players[0] || "Opener 1";
+      nonStriker = nextBattingTeam.players[1] || "Opener 2";
+      currentBowler = pickNextBowler(nextBowlingTeam, "", 0);
+      scoreBefore = await calculateCurrentScoreFromDB(
+        matchId,
+        currentInnings,
+        cycleNumber,
+      );
+    }
   }
 
   const { over, ball: ballNumber } = calculateOverAndBall(
@@ -461,6 +594,7 @@ async function generateAndPersistNextBall(matchId, outcomeGenerator) {
 
   const rawOutcome = outcomeGenerator({
     matchId,
+    cycleNumber,
     innings: currentInnings,
     over,
     ball: ballNumber,
@@ -473,6 +607,7 @@ async function generateAndPersistNextBall(matchId, outcomeGenerator) {
   });
 
   const persistedBall = await createBallWithNextSeq(matchId, {
+    cycleNumber,
     innings: currentInnings,
     over,
     ball: ballNumber,
@@ -513,7 +648,7 @@ async function generateAndPersistNextBall(matchId, outcomeGenerator) {
     currentBowler = pickNextBowler(bowlingTeam, currentBowler, nextOverIndex);
   }
 
-  // Evaluate whether THIS delivery just ended innings 1 (set target) or innings 2 (match completed).
+  // Evaluate whether THIS delivery just ended innings 1 (set target) or innings 2 (complete or mark cycle finished).
   let nextStatus = "live";
   let resultText = null;
   if (isInningsFinished(updatedScore, match, currentInnings, target)) {
@@ -521,13 +656,19 @@ async function generateAndPersistNextBall(matchId, outcomeGenerator) {
       firstInningsScore = updatedScore.runs;
       target = firstInningsScore + 1;
     } else if (currentInnings >= maxInnings) {
-      nextStatus = "completed";
       resultText = computeMatchResult({
         battingTeamName,
         bowlingTeamName,
         innings2Score: updatedScore,
         target,
       });
+      if (isContinuous) {
+        // Stay live so the final ball's snapshot displays the result, and the next tick begins Cycle N+1.
+        nextStatus = "live";
+        lastCompletedCycleResult = `Cycle ${cycleNumber}: ${resultText}`;
+      } else {
+        nextStatus = "completed";
+      }
     }
   }
 
@@ -537,6 +678,9 @@ async function generateAndPersistNextBall(matchId, outcomeGenerator) {
     {
       $set: {
         status: nextStatus,
+        continuousCycles: isContinuous,
+        cycleNumber,
+        lastCompletedCycleResult,
         currentInnings,
         firstInningsScore,
         target,
@@ -561,6 +705,7 @@ async function generateAndPersistNextBall(matchId, outcomeGenerator) {
   return {
     ball: formatBallDTO(persistedBall),
     match: formatMatchDTO(updatedMatch, updatedScore),
+    ...(cycleStartedInfo ? { cycleStarted: cycleStartedInfo } : {}),
   };
 }
 
@@ -619,6 +764,9 @@ async function createFreshMatch({
       title: String(title || "India vs Australia").trim().slice(0, 120),
       venue: String(venue || "Melbourne Cricket Ground").trim().slice(0, 120),
       format: String(format || "T20 Live Demo").trim().slice(0, 60),
+      continuousCycles: false,
+      cycleNumber: 1,
+      lastCompletedCycleResult: null,
       maxInnings: MAX_INNINGS,
       maxOvers,
       currentInnings: 1,
@@ -662,6 +810,7 @@ module.exports = {
   generateAndPersistNextBall,
   generateFreshMatchId,
   getBallsByMatch,
+  getCycleQuery,
   getMatchWithScore,
   isInningsFinished,
   listMatchesWithScores,

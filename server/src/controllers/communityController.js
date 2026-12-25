@@ -138,7 +138,7 @@ function createCommunityController({
       });
     }
 
-    const { innings, over, bucket } = req.body || {};
+    const { innings, over, bucket, cycleNumber } = req.body || {};
     try {
       const prediction = await submitPrediction({
         matchId: id,
@@ -146,6 +146,7 @@ function createCommunityController({
         innings,
         over,
         bucket,
+        ...(cycleNumber !== undefined ? { cycleNumber } : {}),
       });
 
       return res.status(201).json({
@@ -173,6 +174,14 @@ function createCommunityController({
       });
     }
 
+    const cycleParsed = parsePositiveInt(req.query.cycleNumber);
+    if (!cycleParsed.valid) {
+      return res.status(400).json({
+        success: false,
+        message: 'Query parameter "cycleNumber" must be a positive integer.',
+      });
+    }
+
     const matchExists = await Match.exists({ matchId: id });
     if (!matchExists) {
       return res.status(404).json({
@@ -181,7 +190,11 @@ function createCommunityController({
       });
     }
 
-    const predictions = await getUserPredictionsForMatch(id, req.user.id);
+    const predictions = await getUserPredictionsForMatch(
+      id,
+      req.user.id,
+      cycleParsed.value ?? null,
+    );
     return res.json({
       success: true,
       matchId: id,
@@ -207,6 +220,14 @@ function createCommunityController({
       });
     }
 
+    const cycleParsed = parsePositiveInt(req.query.cycleNumber);
+    if (!cycleParsed.valid) {
+      return res.status(400).json({
+        success: false,
+        message: 'Query parameter "cycleNumber" must be a positive integer.',
+      });
+    }
+
     const matchExists = await Match.exists({ matchId: id });
     if (!matchExists) {
       return res.status(404).json({
@@ -216,11 +237,16 @@ function createCommunityController({
     }
 
     const limit = limitParsed.value ?? DEFAULT_LEADERBOARD_LIMIT;
-    const leaderboard = await getMatchLeaderboard(id, { limit });
+    const cycleNumber = cycleParsed.value ?? null;
+    const leaderboard = await getMatchLeaderboard(id, {
+      limit,
+      cycleNumber,
+    });
 
     return res.json({
       success: true,
       matchId: id,
+      cycleNumber,
       count: leaderboard.length,
       leaderboard,
     });

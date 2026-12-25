@@ -5,6 +5,10 @@ interface LeaderboardCardProps {
   isLoading: boolean
   error: string | null
   currentUserId?: string
+  cycleNumber?: number
+  scope?: 'current' | 'all'
+  showCycleToggle?: boolean
+  onScopeChange?: (scope: 'current' | 'all') => void
   onRetry: () => void
 }
 
@@ -13,6 +17,10 @@ export function LeaderboardCard({
   isLoading,
   error,
   currentUserId,
+  cycleNumber,
+  scope = 'all',
+  showCycleToggle = false,
+  onScopeChange,
   onRetry,
 }: LeaderboardCardProps) {
   return (
@@ -21,13 +29,54 @@ export function LeaderboardCard({
       className="section-card community-card"
     >
       <div className="section-header">
-        <h2>Leaderboard</h2>
-        <span className="section-meta">
-          {entries.length} {entries.length === 1 ? 'player' : 'players'}
-        </span>
+        <div>
+          <h2>Leaderboard</h2>
+          <span className="section-meta">
+            {showCycleToggle && scope === 'current' && cycleNumber
+              ? `Cycle ${cycleNumber} · `
+              : showCycleToggle && scope === 'all'
+                ? 'All cycles · '
+                : ''}
+            {entries.length} {entries.length === 1 ? 'player' : 'players'}
+          </span>
+        </div>
+        {showCycleToggle && onScopeChange && (
+          <div
+            aria-label="Leaderboard scope"
+            role="group"
+            style={{ display: 'flex', gap: 6 }}
+          >
+            <button
+              aria-pressed={scope === 'current'}
+              className="match-refresh-btn"
+              onClick={() => onScopeChange('current')}
+              style={
+                scope === 'current'
+                  ? { fontWeight: 700, borderColor: 'currentColor' }
+                  : { opacity: 0.72 }
+              }
+              type="button"
+            >
+              Cycle {cycleNumber ?? 1}
+            </button>
+            <button
+              aria-pressed={scope === 'all'}
+              className="match-refresh-btn"
+              onClick={() => onScopeChange('all')}
+              style={
+                scope === 'all'
+                  ? { fontWeight: 700, borderColor: 'currentColor' }
+                  : { opacity: 0.72 }
+              }
+              type="button"
+            >
+              All
+            </button>
+          </div>
+        )}
       </div>
 
-      {isLoading ? (
+      {isLoading && entries.length === 0 && !error ? (
         <p className="empty-inline" role="status">
           Loading leaderboard...
         </p>
@@ -44,8 +93,11 @@ export function LeaderboardCard({
         </div>
       ) : entries.length === 0 ? (
         <p className="empty-inline">
-          No predictions scored yet. Predict the next over to appear on the
-          board!
+          No predictions scored yet
+          {showCycleToggle && scope === 'current' && cycleNumber
+            ? ` in Cycle ${cycleNumber}`
+            : ''}
+          . Predict the next over to appear on the board!
         </p>
       ) : (
         <div className="leaderboard-table-wrap">

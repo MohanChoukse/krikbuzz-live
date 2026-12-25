@@ -38,6 +38,10 @@ test("Gemini Retry-After parsing, exponential backoff with jitter, and cooldown"
     parseRetryAfterMs({ headers: new Map([["retry-after", "12"]]) }, null),
     12000,
   );
+  assert.equal(
+    parseRetryAfterMs({ headers: new Map([["retry-after", "77760"]]) }, null),
+    77760000,
+  );
   // HTTP Retry-After header (HTTP-date)
   const now = Date.UTC(2026, 11, 24, 10, 0, 0);
   const futureDate = new Date(now + 25000).toUTCString();
@@ -303,13 +307,15 @@ test("live simulator and WS deliver balls during Gemini 429 outage; commentary r
     {
       method: "POST",
       headers: { "content-type": "application/json", cookie: fanCookie },
-      body: JSON.stringify({ question: "What is the current score?" }),
+      body: JSON.stringify({ question: "Describe the momentum of the current innings." }),
     },
   );
   const askBody = await askRes.json();
   assert.equal(askRes.status, 429);
   assert.equal(askRes.headers.get("retry-after"), "30");
   assert.equal(askBody.code, "rate_limited");
+  assert.equal(askBody.cooldownSource, "provider");
+  assert.equal(askBody.quotaCategory, "rate_limit_unknown");
   assert.match(askBody.message, /try again/i);
 
   ws.close();

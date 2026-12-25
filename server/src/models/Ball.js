@@ -27,6 +27,15 @@ const ballSchema = new mongoose.Schema(
         message: "seq must be a positive integer.",
       },
     },
+    cycleNumber: {
+      type: Number,
+      default: 1,
+      min: 1,
+      validate: {
+        validator: Number.isInteger,
+        message: "cycleNumber must be a positive integer.",
+      },
+    },
     innings: {
       type: Number,
       required: true,
@@ -166,6 +175,7 @@ ballSchema.pre("validate", function validateBallConsistency() {
 // Prevent duplicate (matchId, seq) records at the database level.
 ballSchema.index({ matchId: 1, seq: 1 }, { unique: true });
 ballSchema.index({ matchId: 1, innings: 1, seq: 1 });
+ballSchema.index({ matchId: 1, cycleNumber: 1, innings: 1, seq: 1 });
 
 const Ball = mongoose.models.Ball || mongoose.model("Ball", ballSchema);
 

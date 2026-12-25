@@ -4,9 +4,12 @@ const http = require("http");
 const mongoose = require("mongoose");
 const app = require("./app");
 const connectDB = require("./config/db");
+const { ensurePredictionCycleIndex } = require("./models/Prediction");
+const { bootstrapAdminFromEnv } = require("./services/adminBootstrapService");
 const commentaryService = require("./services/commentaryService");
 const { recoverLiveMatchSimulators } = require("./services/matchLifecycleService");
 const { ensureDemoMatch } = require("./services/matchService");
+const matchSummaryService = require("./services/matchSummaryService");
 const { scoreCompletedOver } = require("./services/predictionService");
 const simulatorService = require("./services/simulatorService");
 const websocketService = require("./services/websocketService");
@@ -16,25 +19,92 @@ const port = process.env.PORT || 5000;
 async function startServer() {
   try {
     await connectDB();
+    await ensurePredictionCycleIndex();
+    await bootstrapAdminFromEnv().catch((error) => {
+      console.error("[AdminBootstrap] Startup check failed:", error?.name || "Error");
+    });
     await ensureDemoMatch();
 
     const server = http.createServer(app);
     websocketService.attach(server);
-    simulatorService.setOnBallPersisted(({ ball, match }) => {
+    simulatorService.setOnBallPersisted(({ ball, match, cycleStarted }) => {
       // Broadcast ball event immediately; never wait for AI commentary.
       websocketService.publishBall(ball, match);
+
+      // Notify connected clients when a continuous match rolls into a new T20 cycle.
+      if (cycleStarted) {
+        websocketService.publishEvent(ball.matchId, {
+          type: "cycle_started",
+          matchId: ball.matchId,
+          previousCycleNumber: cycleStarted.previousCycleNumber,
+          cycleNumber: cycleStarted.cycleNumber,
+          previousCycleResult: cycleStarted.previousCycleResult ?? null,
+          seq: ball.seq,
+        });
+      }
 
       // Enqueue AI commentary asynchronously (non-blocking, bounded concurrency).
       commentaryService.enqueueBall({ ball, match });
 
+      // Generate milestone summaries asynchronously ONLY at innings/match milestones.
+      if (cycleStarted && cycleStarted.previousCycleNumber) {
+        void matchSummaryService
+          .generateMilestoneSummary({
+            matchId: ball.matchId,
+            milestoneType: "match",
+            cycleNumber: cycleStarted.previousCycleNumber,
+          })
+          .catch((error) => {
+            console.error(
+              `[MatchSummary:${ball.matchId}] Cycle summary failed:`,
+              error?.name || "Error",
+            );
+          });
+      } else if (match && match.status === "completed") {
+        void matchSummaryService
+          .generateMilestoneSummary({
+            matchId: ball.matchId,
+            milestoneType: "match",
+            cycleNumber: ball.cycleNumber ?? 1,
+          })
+          .catch((error) => {
+            console.error(
+              `[MatchSummary:${ball.matchId}] Match summary failed:`,
+              error?.name || "Error",
+            );
+          });
+      } else if (
+        ball.innings === 1 &&
+        match &&
+        match.firstInningsScore !== null &&
+        match.firstInningsScore !== undefined &&
+        match.target !== null &&
+        match.target !== undefined
+      ) {
+        void matchSummaryService
+          .generateMilestoneSummary({
+            matchId: ball.matchId,
+            milestoneType: "innings_1",
+            cycleNumber: ball.cycleNumber ?? 1,
+          })
+          .catch((error) => {
+            console.error(
+              `[MatchSummary:${ball.matchId}] Innings 1 summary failed:`,
+              error?.name || "Error",
+            );
+          });
+      }
+
       // Score predictions once an over completes (6th legal delivery persisted).
       if (ball.legalDelivery && ball.ball === 6) {
-        void scoreCompletedOver(ball.matchId, ball.innings, ball.over)
+        const cycleNumber = ball.cycleNumber ?? 1;
+        void scoreCompletedOver(ball.matchId, ball.innings, ball.over, cycleNumber)
           .then((result) => {
             if (result.completed) {
               websocketService.publishEvent(ball.matchId, {
                 type: "leaderboard_updated",
                 matchId: ball.matchId,
+                cycleNumber,
                 innings: ball.innings,
                 over: ball.over,
                 scoredCount: result.scoredCount,

@@ -359,41 +359,55 @@ test("T20 2-innings lifecycle, target chase, completion stop, and prediction gua
     const ws = new WebSocket(
       `ws://127.0.0.1:${httpServer.address().port}/ws?matchId=${matchId}&since=0`,
     );
-    const received = [];
-    ws.on("message", (data) => received.push(JSON.parse(data.toString())));
-    await new Promise((resolve) => ws.once("open", resolve));
-    // Wait briefly so client finishes empty replay and switches to live mode.
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    try {
+      const received = [];
+      ws.on("message", (data) => received.push(JSON.parse(data.toString())));
+      await new Promise((resolve) => ws.once("open", resolve));
 
-    wsService.publishEvent(matchId, {
-      type: "chat_message",
-      matchId,
-      message: { username: "Fan", message: "Nice shot!", createdAt: new Date().toISOString() },
-    });
-    wsService.publishEvent(matchId, {
-      type: "leaderboard_updated",
-      matchId,
-      innings: 1,
-      over: 0,
-    });
+      // Wait until the server finishes the empty replay and marks this client live.
+      const readyDeadline = Date.now() + 2000;
+      while (Date.now() < readyDeadline) {
+        const set = wsService.subscribers.get(matchId);
+        const client = set ? Array.from(set)[0] : null;
+        if (client && client.mode === "live") {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
 
-    const stepRes = await generateAndPersistNextBall(matchId, () => ({
-      runs: 4,
-      extras: 0,
-      extraType: "none",
-      wicket: false,
-    }));
-    wsService.publishBall(stepRes.ball, stepRes.match);
+      wsService.publishEvent(matchId, {
+        type: "chat_message",
+        matchId,
+        message: { username: "Fan", message: "Nice shot!", createdAt: new Date().toISOString() },
+      });
+      wsService.publishEvent(matchId, {
+        type: "leaderboard_updated",
+        matchId,
+        innings: 1,
+        over: 0,
+      });
 
-    await new Promise((resolve) => setTimeout(resolve, 120));
-    const ballMsgs = received.filter((m) => m.type === "ball");
-    assert.equal(ballMsgs.length, 1);
-    assert.equal(ballMsgs[0].seq, 1);
-    assert.equal(received.filter((m) => m.type === "chat_message").length, 1);
-    assert.equal(received.filter((m) => m.type === "leaderboard_updated").length, 1);
+      const stepRes = await generateAndPersistNextBall(matchId, () => ({
+        runs: 4,
+        extras: 0,
+        extraType: "none",
+        wicket: false,
+      }));
+      wsService.publishBall(stepRes.ball, stepRes.match);
 
-    ws.close();
-    await wsService.close();
-    await new Promise((resolve) => httpServer.close(resolve));
+      const msgDeadline = Date.now() + 2000;
+      while (received.length < 3 && Date.now() < msgDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      const ballMsgs = received.filter((m) => m.type === "ball");
+      assert.equal(ballMsgs.length, 1);
+      assert.equal(ballMsgs[0].seq, 1);
+      assert.equal(received.filter((m) => m.type === "chat_message").length, 1);
+      assert.equal(received.filter((m) => m.type === "leaderboard_updated").length, 1);
+    } finally {
+      ws.close();
+      await wsService.close();
+      await new Promise((resolve) => httpServer.close(resolve));
+    }
   });
 });

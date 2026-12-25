@@ -69,6 +69,7 @@ test("AI commentary queue: non-blocking, deduped, bounded retries, WS isolation,
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
 
   t.after(async () => {
+    server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
     await Promise.all([
       Ball.deleteMany({ matchId }),
@@ -216,49 +217,119 @@ test("AI commentary queue: non-blocking, deduped, bounded retries, WS isolation,
     await service.shutdown();
   });
 
+  await t.test("long quota cooldown and queue backpressure persist labelled fallback per ball", async () => {
+    let calls = 0;
+    const events = [];
+    const service = createCommentaryService({
+      geminiClient: {
+        generateText: async () => {
+          calls += 1;
+          return {
+            ok: false,
+            statusCode: 429,
+            errorCode: "rate_limited",
+            retryable: true,
+            retryAfterMs: 761000,
+          };
+        },
+      },
+      eventPublisher: (id, payload) => events.push({ id, payload }),
+      minIntervalMs: 0,
+      logger: { error: () => {} },
+    });
+
+    const longWaitBall = await generateAndPersistNextBall(matchId, () => ({
+      runs: 0, extras: 0, extraType: "none", wicket: false,
+    }));
+    service.enqueueBall({ ball: longWaitBall.ball, match: longWaitBall.match });
+    await service.waitForIdle();
+    const longWaitDoc = await Commentary.findOne({ matchId, seq: longWaitBall.ball.seq }).lean();
+    assert.equal(calls, 1);
+    assert.equal(longWaitDoc.status, "failed");
+    assert.equal(longWaitDoc.isFallback, true);
+    assert.match(longWaitDoc.fallbackText, /^\[Rule-based\]/);
+    assert.equal(longWaitDoc.text, "");
+
+    const backlogBall = await generateAndPersistNextBall(matchId, () => ({
+      runs: 1, extras: 0, extraType: "none", wicket: false,
+    }));
+    const noQueueClient = createCommentaryService({
+      geminiClient: { generateText: async () => assert.fail("backpressure must not call Gemini") },
+      maxBacklog: 0,
+      minIntervalMs: 0,
+      eventPublisher: (id, payload) => events.push({ id, payload }),
+      logger: { error: () => {} },
+    });
+    assert.equal(noQueueClient.enqueueBall({ ball: backlogBall.ball, match: backlogBall.match }).fallback, true);
+    await noQueueClient.waitForIdle();
+    const backlogDoc = await Commentary.findOne({ matchId, seq: backlogBall.ball.seq }).lean();
+    assert.equal(backlogDoc.isFallback, true);
+    assert.match(backlogDoc.fallbackText, /^\[Rule-based\]/);
+    await noQueueClient.shutdown();
+    await service.shutdown();
+  });
+
   await t.test("commentary WS event does not modify ball sequence tracking", async () => {
+    const previousBall = await Ball.findOne({ matchId }).sort({ seq: -1 }).lean();
+    const previousSeq = previousBall.seq;
     const httpServer = http.createServer(app);
     const wsService = new MatchWebSocketService();
     wsService.attach(httpServer);
     await new Promise((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
 
     const ws = new WebSocket(
-      `ws://127.0.0.1:${httpServer.address().port}/ws?matchId=${matchId}&since=3`,
+      `ws://127.0.0.1:${httpServer.address().port}/ws?matchId=${matchId}&since=${previousSeq}`,
     );
-    const received = [];
-    ws.on("message", (d) => received.push(JSON.parse(d.toString())));
-    await new Promise((resolve) => ws.once("open", resolve));
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    try {
+      const received = [];
+      ws.on("message", (d) => received.push(JSON.parse(d.toString())));
+      await new Promise((resolve) => ws.once("open", resolve));
 
-    wsService.publishEvent(matchId, {
-      type: "commentary",
-      matchId,
-      seq: 3,
-      innings: 1,
-      over: 0,
-      ball: 3,
-      text: "Nice single!",
-      status: "completed",
-      generatedAt: new Date().toISOString(),
-    });
+      const readyDeadline = Date.now() + 2500;
+      while (Date.now() < readyDeadline) {
+        const set = wsService.subscribers.get(matchId);
+        const client = set ? Array.from(set)[0] : null;
+        if (client && client.mode === "live") {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
 
-    const b4 = await generateAndPersistNextBall(matchId, () => ({
-      runs: 2,
-      extras: 0,
-      extraType: "none",
-      wicket: false,
-    }));
-    wsService.publishBall(b4.ball, b4.match);
-    await new Promise((resolve) => setTimeout(resolve, 100));
+      wsService.publishEvent(matchId, {
+        type: "commentary",
+        matchId,
+        seq: previousSeq,
+        innings: 1,
+        over: 0,
+        ball: previousBall.ball,
+        text: "Nice single!",
+        status: "completed",
+        generatedAt: new Date().toISOString(),
+      });
 
-    assert.equal(received.filter((m) => m.type === "commentary").length, 1);
-    const balls = received.filter((m) => m.type === "ball");
-    assert.equal(balls.length, 1);
-    assert.equal(balls[0].seq, 4);
+      const nextBall = await generateAndPersistNextBall(matchId, () => ({
+        runs: 2,
+        extras: 0,
+        extraType: "none",
+        wicket: false,
+      }));
+      wsService.publishBall(nextBall.ball, nextBall.match);
 
-    ws.close();
-    await wsService.close();
-    await new Promise((resolve) => httpServer.close(resolve));
+      const msgDeadline = Date.now() + 2500;
+      while (received.length < 2 && Date.now() < msgDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+
+      assert.equal(received.filter((m) => m.type === "commentary").length, 1);
+      const balls = received.filter((m) => m.type === "ball");
+      assert.equal(balls.length, 1);
+      assert.equal(balls[0].seq, previousSeq + 1);
+    } finally {
+      ws.close();
+      await wsService.close();
+      httpServer.closeAllConnections?.();
+      await new Promise((resolve) => httpServer.close(resolve));
+    }
   });
 });
 
@@ -288,6 +359,9 @@ test("Ask the Match: deterministic grounding, honest refusals, injection guard, 
       target: 151,
       battingTeam: "Australia",
       bowlingTeam: "India",
+      currentBatsman: "David Warner",
+      nonStriker: "Travis Head",
+      currentBowler: "Mohammed Siraj",
     },
     {
       ...DEMO_MATCH_TEMPLATE,
@@ -361,6 +435,7 @@ test("Ask the Match: deterministic grounding, honest refusals, injection guard, 
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
 
   t.after(async () => {
+    server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
     await Promise.all([
       Ball.deleteMany({ matchId: { $in: [matchId, noPlayerMatchId] } }),
@@ -405,12 +480,12 @@ test("Ask the Match: deterministic grounding, honest refusals, injection guard, 
     );
   });
 
-  await t.test("grounded question passes verified context and returns clean answer", async () => {
+  await t.test("complex question passes verified context and returns clean answer", async () => {
     aiCalls = 0;
     const res = await fetch(`${baseUrl}/api/matches/${matchId}/ask`, {
       method: "POST",
       headers: { "content-type": "application/json", cookie: fanCookie },
-      body: JSON.stringify({ question: "What is the current score?" }),
+      body: JSON.stringify({ question: "Describe the momentum of the current innings." }),
     });
     const body = await res.json();
     assert.equal(res.status, 200);
@@ -420,6 +495,29 @@ test("Ask the Match: deterministic grounding, honest refusals, injection guard, 
     assert.equal(aiCalls, 1);
     assert.match(capturedPrompt, /"runsRequired":137/);
     assert.match(capturedPrompt, /"topScorer":\{"name":"Travis Head","runs":10/);
+  });
+
+  await t.test("common scorecard questions use verified data without calling Gemini", async () => {
+    aiCalls = 0;
+    const expectedAnswers = new Map([
+      ["What is the current run rate?", /14\.00 runs per over \(14\/1 in 1\.0 overs\)/],
+      ["What is the current score?", /Australia are 14\/1 in 1\.0 overs/],
+      ["How many wickets have fallen?", /1 wicket has fallen/],
+      ["How many fours and sixes?", /1 four and 1 six/],
+      ["Who is batting?", /David Warner and Travis Head are batting for Australia/],
+      ["Who is bowling?", /Mohammed Siraj is currently bowling for India/],
+    ]);
+    for (const [question, expectedAnswer] of expectedAnswers) {
+      const response = await fetch(`${baseUrl}/api/matches/${matchId}/ask`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: fanCookie },
+        body: JSON.stringify({ question }),
+      });
+      const body = await response.json();
+      assert.equal(response.status, 200, question);
+      assert.match(body.answer, expectedAnswer, question);
+    }
+    assert.equal(aiCalls, 0);
   });
 
   await t.test("missing player data refuses honestly without calling Gemini", async () => {

@@ -24,6 +24,15 @@ const commentarySchema = new mongoose.Schema(
         message: "seq must be a positive integer.",
       },
     },
+    cycleNumber: {
+      type: Number,
+      default: 1,
+      min: 1,
+      validate: {
+        validator: Number.isInteger,
+        message: "cycleNumber must be a positive integer.",
+      },
+    },
     innings: {
       type: Number,
       required: true,
@@ -57,6 +66,25 @@ const commentarySchema = new mongoose.Schema(
       default: "",
       trim: true,
       maxlength: 600,
+    },
+    fallbackText: {
+      type: String,
+      default: "",
+      trim: true,
+      maxlength: 400,
+    },
+    isFallback: {
+      type: Boolean,
+      default: false,
+    },
+    credentialLabel: {
+      type: String,
+      enum: ["Commentary Primary", "Commentary Fallback", null],
+      default: null,
+    },
+    priority: {
+      type: Number,
+      default: 10,
     },
     status: {
       type: String,

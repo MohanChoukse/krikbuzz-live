@@ -43,14 +43,18 @@ export function OverPredictionCard({
     text: string
   } | null>(null)
 
+  const cycleNumber = match.cycleNumber ?? 1
   const innings = match.currentInnings
   const maxOvers = match.maxOvers ?? 20
   const isMatchCompleted = match.status === 'completed'
   const completedOvers = Math.floor(match.legalBalls / 6)
   const ballInCurrentOver = match.legalBalls % 6
+  const cycleBalls = balls.filter(
+    (b) => (b.cycleNumber ?? 1) === cycleNumber && b.innings === innings,
+  )
   const currentOverHasStarted =
     ballInCurrentOver > 0 ||
-    balls.some((b) => b.innings === innings && b.over === completedOvers)
+    cycleBalls.some((b) => b.over === completedOvers)
 
   // Target the next over that has not yet started (always 0-based `over`).
   const targetOver = currentOverHasStarted ? completedOvers + 1 : completedOvers
@@ -58,16 +62,19 @@ export function OverPredictionCard({
   const activeOverLabel = noMoreOversInInnings
     ? 'Final over reached'
     : `Over ${targetOver + 1} (${targetOver}.0–${targetOver + 1}.0)`
-  const feedbackKey = `${match.matchId}:${innings}:${targetOver}`
+  const feedbackKey = `${match.matchId}:${cycleNumber}:${innings}:${targetOver}`
   const visibleFeedback = feedback?.key === feedbackKey ? feedback : null
 
   const existingForTarget = myPredictions.find(
-    (p) => p.innings === innings && p.over === targetOver,
+    (p) =>
+      (p.cycleNumber ?? 1) === cycleNumber &&
+      p.innings === innings &&
+      p.over === targetOver,
   )
   const isTargetLocked =
     isMatchCompleted ||
     noMoreOversInInnings ||
-    balls.some((b) => b.innings === innings && b.over === targetOver)
+    cycleBalls.some((b) => b.over === targetOver)
 
   const isFan = isAuthenticated && userRole === 'fan'
   const controlsDisabled =
@@ -83,6 +90,7 @@ export function OverPredictionCard({
     setFeedback(null)
     try {
       const response = await submitOverPrediction(match.matchId, {
+        cycleNumber,
         innings,
         over: targetOver,
         bucket,
@@ -224,8 +232,9 @@ export function OverPredictionCard({
           <p className="info-card-label">Recent Results</p>
           <ul className="prediction-history-list">
             {recentScored.map((item) => (
-              <li key={item.id || `${item.innings}-${item.over}`}>
+              <li key={item.id || `${item.cycleNumber ?? 1}-${item.innings}-${item.over}`}>
                 <span>
+                  {(item.cycleNumber ?? 1) > 1 ? `Cycle ${item.cycleNumber}, ` : ''}
                   Inn {item.innings}, Over {item.over + 1}: picked{' '}
                   <strong>{item.bucket}</strong>, actual{' '}
                   <strong>{item.actualRuns}</strong> ({item.actualBucket})

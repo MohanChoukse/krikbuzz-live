@@ -1,17 +1,20 @@
 const Ball = require("../models/Ball");
 const Commentary = require("../models/Commentary");
 const Match = require("../models/Match");
-const { createGeminiClient } = require("./geminiClient");
+const { createAIProviderClient } = require("./aiProvider");
+const { getCycleQuery } = require("./matchService");
 const { calculateInningsScore, describeBallOutcome } = require("./scoringService");
 const websocketService = require("./websocketService");
 
 const DEFAULT_MAX_CONCURRENCY = 1;
-const DEFAULT_MAX_ATTEMPTS = 3;
+const DEFAULT_MAX_ATTEMPTS = 2;
 const DEFAULT_MAX_QUEUE_SIZE = 200;
+const DEFAULT_MAX_BACKLOG = 3;
 const DEFAULT_MIN_INTERVAL_MS = 5000;
 const DEFAULT_RETRY_DELAYS_MS = [5000, 15000, 30000];
 const DEFAULT_JITTER_MS = 500;
 const MAX_COMMENTARY_TEXT_LENGTH = 360;
+const MAX_COMMENTARY_RETRY_WAIT_MS = 30000;
 
 function calculateRetryDelayMs({
   attemptNumber,
@@ -43,11 +46,15 @@ function formatCommentaryDTO(doc) {
     id: doc._id ? doc._id.toString() : undefined,
     matchId: doc.matchId,
     ballId: doc.ballId ? doc.ballId.toString() : undefined,
+    cycleNumber: doc.cycleNumber ?? 1,
     seq: doc.seq,
     innings: doc.innings,
     over: doc.over,
     ball: doc.ball,
     text: doc.text || "",
+    fallbackText: doc.fallbackText || "",
+    isFallback: Boolean(doc.isFallback),
+    credentialLabel: doc.credentialLabel ?? null,
     status: doc.status,
     errorCode: doc.errorCode ?? null,
     generatedAt: doc.generatedAt ?? null,
@@ -58,6 +65,7 @@ function formatCommentaryDTO(doc) {
 function buildBallCommentaryPrompt({ ball, match }) {
   const facts = {
     matchTitle: match?.title || `${ball.matchId}`,
+    cycleNumber: ball.cycleNumber ?? match?.cycleNumber ?? 1,
     battingTeam: match?.battingTeam || null,
     bowlingTeam: match?.bowlingTeam || null,
     innings: ball.innings,
@@ -95,27 +103,65 @@ function cleanCommentaryText(rawText) {
     .slice(0, MAX_COMMENTARY_TEXT_LENGTH);
 }
 
+function getBallCommentaryPriority(ball) {
+  if (!ball) return 10;
+  if (ball.wicket) return 100; // Highest: wickets
+  if (Number(ball.runs) === 6) return 80; // Sixes
+  if (Number(ball.runs) === 4) return 70; // Fours
+  if (ball.legalDelivery && ball.ball === 6) return 60; // End-of-over milestone
+  if (ball.extraType && ball.extraType !== "none") return 30;
+  return 10;
+}
+
+/**
+ * Clearly labelled deterministic rule-based fallback used ONLY when the AI provider
+ * fails or is rate-limited. Never stored in `text` or presented as AI-generated prose.
+ */
+function buildRuleBasedFallbackCommentary({ ball, match }) {
+  const outcome = ball?.summary || describeBallOutcome(ball || {});
+  const team = match?.battingTeam ? `${match.battingTeam} ` : "";
+  const scorePart =
+    match && typeof match.score === "number" && typeof match.wickets === "number"
+      ? ` — ${team}${match.score}/${match.wickets}${match.currentOver ? ` (${match.currentOver} ov)` : ""}`
+      : "";
+  const overPart =
+    ball && Number.isInteger(ball.over) && Number.isInteger(ball.ball)
+      ? `${ball.over}.${ball.ball}: `
+      : "";
+  return `[Rule-based] ${overPart}${outcome}${scorePart}.`.slice(0, 360);
+}
+
 function createCommentaryService({
-  geminiClient = createGeminiClient({ tag: "Commentary" }),
+  aiClient,
+  geminiClient,
   eventPublisher = (matchId, payload) =>
     websocketService.publishEvent(matchId, payload),
   maxConcurrency = DEFAULT_MAX_CONCURRENCY,
   maxAttempts = DEFAULT_MAX_ATTEMPTS,
   maxQueueSize = DEFAULT_MAX_QUEUE_SIZE,
-  minIntervalMs = DEFAULT_MIN_INTERVAL_MS,
+  maxBacklog = DEFAULT_MAX_BACKLOG,
+  minIntervalMs,
   retryDelaysMs = DEFAULT_RETRY_DELAYS_MS,
   jitterMs = DEFAULT_JITTER_MS,
   random = Math.random,
+  enableRuleBasedFallback = true,
   logger = console,
 } = {}) {
+  const activeClient =
+    aiClient ||
+    geminiClient ||
+    createAIProviderClient({ moduleName: "commentary", tag: "Commentary", logger });
+  const effectiveMinIntervalMs = minIntervalMs !== undefined ? minIntervalMs : DEFAULT_MIN_INTERVAL_MS;
   const queue = [];
   const trackedKeys = new Set(); // "${matchId}:${seq}"
   const retryTimers = new Set();
   let activeCount = 0;
+  let fallbackActiveCount = 0;
   let shuttingDown = false;
   let pumpScheduled = false;
   let paceTimer = null;
   let lastRequestStartedAt = 0;
+  let lastLatencyMs = null;
 
   function getJobKey(matchId, seq) {
     return `${matchId}:${seq}`;
@@ -145,7 +191,7 @@ function createCommentaryService({
 
   function scheduleRetry(job, attemptNumber, retryAfterMs = null) {
     if (shuttingDown) {
-      trackedKeys.delete(job.key);
+      void saveFallback(job, "shutdown_cancelled");
       return;
     }
     const delay = calculateRetryDelayMs({
@@ -172,6 +218,61 @@ function createCommentaryService({
     retryTimers.add(timer);
   }
 
+  async function saveFallback(job, errorCode, suppliedContext = null) {
+    fallbackActiveCount += 1;
+    try {
+      const context = suppliedContext || await resolveContext(job);
+      if (!context) return;
+      const { ball, match } = context;
+      const fallbackText = enableRuleBasedFallback
+        ? buildRuleBasedFallbackCommentary({ ball, match })
+        : "";
+      await Commentary.findOneAndUpdate(
+        { matchId: ball.matchId, seq: ball.seq, status: { $ne: "completed" } },
+        {
+          $setOnInsert: {
+            ballId: ball.id || ball._id,
+            innings: ball.innings,
+            over: ball.over,
+            ball: ball.ball,
+          },
+          $set: {
+            cycleNumber: ball.cycleNumber ?? match?.cycleNumber ?? 1,
+            status: "failed",
+            text: "",
+            fallbackText,
+            isFallback: Boolean(fallbackText),
+            credentialLabel: null,
+            errorCode,
+          },
+        },
+        { upsert: true, returnDocument: "after" },
+      );
+      eventPublisher(ball.matchId, {
+        type: "commentary",
+        matchId: ball.matchId,
+        cycleNumber: ball.cycleNumber ?? match?.cycleNumber ?? 1,
+        seq: ball.seq,
+        innings: ball.innings,
+        over: ball.over,
+        ball: ball.ball,
+        text: "",
+        fallbackText,
+        isFallback: Boolean(fallbackText),
+        status: "failed",
+        errorCode,
+        generatedAt: null,
+      });
+    } catch (error) {
+      if (error?.code !== 11000) {
+        logger.error(`[Commentary:${job.matchId}#${job.seq}] Fallback failed: ${error?.name || "Error"}`);
+      }
+    } finally {
+      trackedKeys.delete(job.key);
+      fallbackActiveCount -= 1;
+    }
+  }
+
   async function resolveContext(job) {
     let ball = job.ball;
     let match = job.match;
@@ -194,14 +295,21 @@ function createCommentaryService({
     if (!match) {
       const dbMatch = await Match.findOne({ matchId: job.matchId }).lean();
       if (dbMatch) {
+        const cycleNumber = ball.cycleNumber ?? dbMatch.cycleNumber ?? 1;
         const score = calculateInningsScore(
-          await Ball.find({ matchId: job.matchId, innings: ball.innings, seq: { $lte: ball.seq } })
+          await Ball.find({
+            matchId: job.matchId,
+            innings: ball.innings,
+            ...getCycleQuery(cycleNumber),
+            seq: { $lte: ball.seq },
+          })
             .select("innings seq runs extras extraType wicket legalDelivery totalRuns")
             .lean(),
           ball.innings,
         );
         match = {
           title: dbMatch.title,
+          cycleNumber,
           battingTeam: dbMatch.battingTeam,
           bowlingTeam: dbMatch.bowlingTeam,
           score: score.runs,
@@ -224,6 +332,7 @@ function createCommentaryService({
 
     const { ball, match } = context;
 
+    const priority = job.priority ?? getBallCommentaryPriority(ball);
     // Atomically claim/create the single commentary doc per (matchId, seq).
     let doc;
     try {
@@ -238,7 +347,11 @@ function createCommentaryService({
             over: ball.over,
             ball: ball.ball,
           },
-          $set: { status: "processing" },
+          $set: {
+            status: "processing",
+            cycleNumber: ball.cycleNumber ?? match?.cycleNumber ?? 1,
+            priority,
+          },
           $inc: { attempts: 1 },
         },
         { upsert: true, returnDocument: "after" },
@@ -259,12 +372,16 @@ function createCommentaryService({
 
     const currentAttempt = doc.attempts || 1;
     const prompt = buildBallCommentaryPrompt({ ball, match });
-    const aiResult = await geminiClient.generateText({
+    const aiResult = await activeClient.generateText({
       prompt,
+      dedupeKey: `commentary:${ball.matchId}:${ball.seq}`,
       systemInstruction: COMMENTARY_SYSTEM_INSTRUCTION,
       temperature: 0.4,
       maxOutputTokens: 120,
     });
+    if (typeof aiResult.latencyMs === "number") {
+      lastLatencyMs = aiResult.latencyMs;
+    }
 
     const cleanedText = aiResult.ok ? cleanCommentaryText(aiResult.text) : "";
 
@@ -275,6 +392,7 @@ function createCommentaryService({
         {
           $set: {
             text: cleanedText,
+            credentialLabel: aiResult.credentialLabel || "Commentary Primary",
             status: "completed",
             errorCode: null,
             generatedAt,
@@ -288,11 +406,13 @@ function createCommentaryService({
       eventPublisher(ball.matchId, {
         type: "commentary",
         matchId: ball.matchId,
+        cycleNumber: ball.cycleNumber ?? 1,
         seq: ball.seq,
         innings: ball.innings,
         over: ball.over,
         ball: ball.ball,
         text: updated.text,
+        credentialLabel: updated.credentialLabel ?? null,
         status: "completed",
         generatedAt: generatedAt.toISOString(),
       });
@@ -303,7 +423,8 @@ function createCommentaryService({
     const retryable = aiResult.ok ? true : Boolean(aiResult.retryable);
     const retryAfterMs = aiResult.ok ? null : aiResult.retryAfterMs ?? null;
 
-    if (retryable && currentAttempt < maxAttempts && !shuttingDown) {
+    const retryWaitIsShort = !retryAfterMs || retryAfterMs <= MAX_COMMENTARY_RETRY_WAIT_MS;
+    if (retryable && retryWaitIsShort && currentAttempt < maxAttempts && !shuttingDown) {
       await Commentary.updateOne(
         { _id: doc._id, status: { $ne: "completed" } },
         { $set: { status: "pending", errorCode } },
@@ -312,33 +433,16 @@ function createCommentaryService({
       return;
     }
 
-    await Commentary.updateOne(
-      { _id: doc._id, status: { $ne: "completed" } },
-      { $set: { status: "failed", errorCode } },
-    );
-    trackedKeys.delete(job.key);
-
-    eventPublisher(ball.matchId, {
-      type: "commentary",
-      matchId: ball.matchId,
-      seq: ball.seq,
-      innings: ball.innings,
-      over: ball.over,
-      ball: ball.ball,
-      text: "",
-      status: "failed",
-      errorCode,
-      generatedAt: null,
-    });
+    await saveFallback(job, errorCode, context);
   }
 
   function pump() {
     while (activeCount < maxConcurrency && queue.length > 0 && !shuttingDown) {
-      // Respect minimum pacing between requests to stay under RPM quotas.
-      if (minIntervalMs > 0 && lastRequestStartedAt > 0) {
+      // Respect minimum pacing between requests (e.g. for remote RPM quotas).
+      if (effectiveMinIntervalMs > 0 && lastRequestStartedAt > 0) {
         const elapsed = Date.now() - lastRequestStartedAt;
-        if (elapsed < minIntervalMs) {
-          schedulePump(minIntervalMs - elapsed);
+        if (elapsed < effectiveMinIntervalMs) {
+          schedulePump(effectiveMinIntervalMs - elapsed);
           return;
         }
       }
@@ -351,7 +455,8 @@ function createCommentaryService({
           logger.error(
             `[Commentary:${job.matchId}#${job.seq}] Worker error: ${error?.name || "Error"}`,
           );
-          trackedKeys.delete(job.key);
+          // Never leave the Commentary record stranded in "processing" on unexpected errors.
+          void saveFallback(job, "worker_error");
         })
         .finally(() => {
           activeCount -= 1;
@@ -375,23 +480,38 @@ function createCommentaryService({
         return { queued: false, reason: "duplicate" };
       }
 
-      if (queue.length >= maxQueueSize) {
-        logger.error(
-          `[Commentary:${ball.matchId}#${ball.seq}] Queue full (${maxQueueSize}); skipping job.`,
-        );
-        return { queued: false, reason: "queue_full" };
-      }
-
+      const priority = getBallCommentaryPriority(ball);
       trackedKeys.add(key);
-      queue.push({
+      const job = {
         key,
         matchId: ball.matchId,
         seq: ball.seq,
+        priority,
+        enqueuedAt: Date.now(),
         ball: { ...ball },
         match: match ? { ...match } : null,
+      };
+      if (
+        typeof activeClient.getCooldownRemainingMs === "function" &&
+        activeClient.getCooldownRemainingMs() > MAX_COMMENTARY_RETRY_WAIT_MS
+      ) {
+        void saveFallback(job, "rate_limited");
+        return { queued: true, fallback: true, reason: "cooldown_fallback" };
+      }
+      if (queue.length >= Math.min(maxBacklog, maxQueueSize)) {
+        void saveFallback(job, "backlog");
+        return { queued: true, fallback: true, reason: "backlog_fallback" };
+      }
+      queue.push(job);
+      // Prioritize wickets, sixes, fours, and end-of-over deliveries ahead of routine dots/singles.
+      queue.sort((a, b) => {
+        if ((b.priority || 0) !== (a.priority || 0)) {
+          return (b.priority || 0) - (a.priority || 0);
+        }
+        return (a.enqueuedAt || 0) - (b.enqueuedAt || 0);
       });
       schedulePump();
-      return { queued: true };
+      return { queued: true, priority };
     } catch (error) {
       logger.error(`[Commentary] Enqueue error: ${error?.name || "Error"}`);
       return { queued: false, reason: "error" };
@@ -402,6 +522,7 @@ function createCommentaryService({
     const deadline = Date.now() + timeoutMs;
     while (
       (activeCount > 0 ||
+        fallbackActiveCount > 0 ||
         queue.length > 0 ||
         retryTimers.size > 0 ||
         paceTimer !== null) &&
@@ -424,7 +545,7 @@ function createCommentaryService({
     queue.length = 0;
 
     const deadline = Date.now() + timeoutMs;
-    while (activeCount > 0 && Date.now() < deadline) {
+    while ((activeCount > 0 || fallbackActiveCount > 0) && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
     trackedKeys.clear();
@@ -432,10 +553,14 @@ function createCommentaryService({
 
   function getStats() {
     return {
-      activeCount,
+      activeCount: activeCount + fallbackActiveCount,
       queuedCount: queue.length,
       trackedCount: trackedKeys.size,
       retryScheduledCount: retryTimers.size,
+      lastLatencyMs,
+      dailyRequestBudget: activeClient.getMetrics?.().dailyRequestBudget ?? null,
+      dailyRequestsUsed: activeClient.getMetrics?.().dailyRequestsUsed ?? null,
+      dailyRequestsRemaining: activeClient.getMetrics?.().dailyRequestsRemaining ?? null,
       shuttingDown,
     };
   }
@@ -464,12 +589,57 @@ async function getCommentaryByMatch(
   return rows.map(formatCommentaryDTO);
 }
 
+async function getCommentaryStatsByMatch(matchId) {
+  const rows = await Commentary.aggregate([
+    { $match: { matchId } },
+    {
+      $group: {
+        _id: {
+          status: "$status",
+          isFallback: { $eq: ["$isFallback", true] },
+          credentialLabel: "$credentialLabel",
+        },
+        count: { $sum: 1 },
+      },
+    },
+  ]);
+
+  let completedCount = 0;
+  let primaryCount = 0;
+  let fallbackCount = 0;
+  let ruleBasedCount = 0;
+
+  for (const row of rows) {
+    const c = row.count || 0;
+    if (row._id.status === "completed" && !row._id.isFallback) {
+      completedCount += c;
+      if (row._id.credentialLabel === "Commentary Fallback") {
+        fallbackCount += c;
+      } else {
+        primaryCount += c;
+      }
+    } else if (row._id.isFallback) {
+      ruleBasedCount += c;
+    }
+  }
+
+  return {
+    completedCount,
+    primaryCount,
+    fallbackCount,
+    ruleBasedCount,
+  };
+}
+
 const defaultCommentaryService = createCommentaryService();
 
 module.exports = defaultCommentaryService;
 module.exports.MAX_COMMENTARY_TEXT_LENGTH = MAX_COMMENTARY_TEXT_LENGTH;
 module.exports.buildBallCommentaryPrompt = buildBallCommentaryPrompt;
+module.exports.buildRuleBasedFallbackCommentary = buildRuleBasedFallbackCommentary;
 module.exports.calculateRetryDelayMs = calculateRetryDelayMs;
 module.exports.createCommentaryService = createCommentaryService;
 module.exports.formatCommentaryDTO = formatCommentaryDTO;
+module.exports.getBallCommentaryPriority = getBallCommentaryPriority;
 module.exports.getCommentaryByMatch = getCommentaryByMatch;
+module.exports.getCommentaryStatsByMatch = getCommentaryStatsByMatch;

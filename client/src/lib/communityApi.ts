@@ -32,7 +32,12 @@ export function sendChatMessage(
 
 export function submitOverPrediction(
   matchId: string,
-  payload: { innings: number; over: number; bucket: PredictionBucket },
+  payload: {
+    cycleNumber?: number
+    innings: number
+    over: number
+    bucket: PredictionBucket
+  },
 ): Promise<SubmitPredictionResponse> {
   return apiRequest<SubmitPredictionResponse>(
     `/matches/${encodeURIComponent(matchId)}/predictions`,
@@ -54,8 +59,13 @@ export function fetchMyPredictions(
 export function fetchLeaderboard(
   matchId: string,
   limit = 50,
+  cycleNumber?: number | null,
 ): Promise<LeaderboardResponse> {
+  const params = new URLSearchParams({ limit: String(limit) })
+  if (typeof cycleNumber === 'number' && Number.isInteger(cycleNumber) && cycleNumber >= 1) {
+    params.set('cycleNumber', String(cycleNumber))
+  }
   return apiRequest<LeaderboardResponse>(
-    `/matches/${encodeURIComponent(matchId)}/leaderboard?limit=${encodeURIComponent(String(limit))}`,
+    `/matches/${encodeURIComponent(matchId)}/leaderboard?${params.toString()}`,
   )
 }

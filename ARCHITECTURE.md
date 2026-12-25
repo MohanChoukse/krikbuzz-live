@@ -204,8 +204,10 @@ ws.onclose = (event) => console.log('Closed:', event.code, event.reason)
 ### Chat Flow, Rate Limiting & AI Moderation
 
 1. `POST /api/matches/:id/chat` enforces `requireSameOrigin` → `authenticateToken` → `requireRole("fan")` → `chatRateLimiter` (5 messages per 10s per `req.user.id`, HTTP `429` with `Retry-After`) → message validation (`400`) → match existence (`404`) → Gemini AI moderation (`moderationService.js`) → MongoDB save (`201`) → `chat_message` broadcast on the existing `/ws` socket.
-2. **Moderation behavior:** Reuses `GEMINI_API_KEY` server-side via native `fetch` with a `5s` timeout. Blocked content returns HTTP `422` and is never saved. Provider errors/timeouts/missing keys fail closed safely with HTTP `503` without crashing the backend or persisting unmoderated messages.
+2. **Moderation behavior:** Uses the dedicated `CHAT_MODERATION_GEMINI_API_KEY` through the centralized Gemini HTTP client. Blocked content returns HTTP `422` and is never saved. Provider errors/timeouts/missing keys fail closed safely with HTTP `503` without crashing the backend or persisting unmoderated messages.
 3. **In-memory rate limiter limitation:** `ChatRateLimiter` tracks sliding windows in process memory. For multiple backend instances behind a load balancer, replace its `Map` with a shared Redis store (e.g., sorted-set sliding window or Lua script keyed by `chat_rl:<userId>`).
+4. **AI health and quota isolation:** `GET /api/ai/status?module=commentary|ask_match|chat_moderation|match_summary` reports the selected module's safe health/configuration status without making a provider request. The no-parameter route remains Commentary status. Modules share cooldowns only when configured with the same quota group; configure different groups only after verifying that the credentials belong to independent Google projects.
+5. **Ask Match deterministic answers:** Current score, run rate, wickets, boundary counts, batting players/team, and current bowler/team are answered from stored match data without a Gemini request when those facts are available.
 
 ### Next-Over Predictions & Scoring
 
@@ -224,8 +226,13 @@ ws.onclose = (event) => console.log('Closed:', event.code, event.reason)
 
 ### Required Environment Variables
 
-- `GEMINI_API_KEY`: Server-side API key used by moderation, commentary, and Ask the Match. Never exposed to the client.
-- `GEMINI_MODEL`: Optional override (default `gemini-3.5-flash-lite`).
+- `COMMENTARY_GEMINI_API_KEY` and `COMMENTARY_GEMINI_FALLBACK_API_KEY`
+- `ASK_MATCH_GEMINI_API_KEY`
+- `MATCH_SUMMARY_GEMINI_API_KEY`
+- `CHAT_MODERATION_GEMINI_API_KEY`
+- Models: `COMMENTARY_GEMINI_MODEL`, `COMMENTARY_GEMINI_FALLBACK_MODEL`, `ASK_MATCH_GEMINI_MODEL`, `MATCH_SUMMARY_GEMINI_MODEL`, `CHAT_MODERATION_GEMINI_MODEL`.
+- Quota groups: `COMMENTARY_GEMINI_QUOTA_GROUP`, `COMMENTARY_GEMINI_FALLBACK_QUOTA_GROUP`, `ASK_MATCH_GEMINI_QUOTA_GROUP`, `MATCH_SUMMARY_GEMINI_QUOTA_GROUP`, `CHAT_MODERATION_GEMINI_QUOTA_GROUP`. Keys in one Google project must share a group; key values are never exposed to clients.
+- `COMMENTARY_GEMINI_DAILY_REQUEST_BUDGET` (default `250` requests per UTC day per commentary credential; excess balls receive the explicitly labelled rule-based fallback).
 
 ---
 

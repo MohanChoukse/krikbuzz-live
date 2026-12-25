@@ -1,8 +1,9 @@
 import { useState, type FormEvent } from 'react'
 import { Link } from 'react-router-dom'
 import { ApiError } from '../../lib/api'
+import { getAIStatusLabel } from '../../lib/aiApi'
 import { sendChatMessage } from '../../lib/communityApi'
-import type { ChatMessageRecord } from '../../types/match'
+import type { AIProviderStatus, ChatMessageRecord } from '../../types/match'
 
 const MAX_MESSAGE_LENGTH = 500
 
@@ -13,6 +14,7 @@ interface FanChatProps {
   loadError: string | null
   isAuthenticated: boolean
   userRole?: 'fan' | 'admin'
+  aiStatus?: AIProviderStatus | null
   onRetry: () => void
   onMessageSent: (message: ChatMessageRecord) => void
 }
@@ -32,6 +34,7 @@ export function FanChat({
   loadError,
   isAuthenticated,
   userRole,
+  aiStatus,
   onRetry,
   onMessageSent,
 }: FanChatProps) {
@@ -177,7 +180,10 @@ export function FanChat({
             <span>Chat posting is reserved for fan accounts.</span>
           ) : (
             <span>
-              AI-moderated &middot; {draft.length}/{MAX_MESSAGE_LENGTH}
+              {aiStatus && !aiStatus.available
+                ? `AI moderation (${getAIStatusLabel(aiStatus)})`
+                : `AI-moderated${aiStatus?.provider ? ` (${aiStatus.provider})` : ''}`}{' '}
+              &middot; {draft.length}/{MAX_MESSAGE_LENGTH}
             </span>
           )}
         </div>

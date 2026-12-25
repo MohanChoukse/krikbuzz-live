@@ -66,6 +66,24 @@ const matchSchema = new mongoose.Schema(
       enum: ["upcoming", "live", "completed"],
       default: "live",
     },
+    continuousCycles: {
+      type: Boolean,
+      default: false,
+    },
+    cycleNumber: {
+      type: Number,
+      default: 1,
+      min: 1,
+      validate: {
+        validator: Number.isInteger,
+        message: "cycleNumber must be a positive integer.",
+      },
+    },
+    lastCompletedCycleResult: {
+      type: String,
+      default: null,
+      trim: true,
+    },
     maxInnings: {
       type: Number,
       default: 2,

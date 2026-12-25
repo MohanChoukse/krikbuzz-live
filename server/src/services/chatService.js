@@ -41,6 +41,7 @@ function formatChatMessageDTO(doc) {
     userId: doc.userId ? doc.userId.toString() : undefined,
     username: doc.username,
     message: doc.message,
+    messageType: doc.messageType || "user",
     createdAt: doc.createdAt,
   };
 }
@@ -51,6 +52,7 @@ async function createChatMessage({ matchId, user, message }) {
     userId: user.id,
     username: user.name,
     message,
+    messageType: "user",
   });
 
   return formatChatMessageDTO(created);

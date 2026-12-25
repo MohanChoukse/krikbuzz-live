@@ -30,6 +30,11 @@ const chatMessageSchema = new mongoose.Schema(
       minlength: 1,
       maxlength: MAX_CHAT_MESSAGE_LENGTH,
     },
+    messageType: {
+      type: String,
+      enum: ["user", "system"],
+      default: "user",
+    },
   },
   {
     timestamps: { createdAt: true, updatedAt: false },
