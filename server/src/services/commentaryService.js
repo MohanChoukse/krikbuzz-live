@@ -154,6 +154,7 @@ function createCommentaryService({
   const effectiveMinIntervalMs = minIntervalMs !== undefined ? minIntervalMs : DEFAULT_MIN_INTERVAL_MS;
   const queue = [];
   const trackedKeys = new Set(); // "${matchId}:${seq}"
+  const finalizedKeys = new Set();
   const retryTimers = new Set();
   let activeCount = 0;
   let fallbackActiveCount = 0;
@@ -269,6 +270,7 @@ function createCommentaryService({
       }
     } finally {
       trackedKeys.delete(job.key);
+      finalizedKeys.add(job.key);
       fallbackActiveCount -= 1;
     }
   }
@@ -402,6 +404,7 @@ function createCommentaryService({
       ).lean();
 
       trackedKeys.delete(job.key);
+      finalizedKeys.add(job.key);
 
       eventPublisher(ball.matchId, {
         type: "commentary",
@@ -479,6 +482,9 @@ function createCommentaryService({
       if (trackedKeys.has(key)) {
         return { queued: false, reason: "duplicate" };
       }
+      if (finalizedKeys.has(key)) {
+        return { queued: false, reason: "duplicate" };
+      }
 
       const priority = getBallCommentaryPriority(ball);
       trackedKeys.add(key);
@@ -491,6 +497,13 @@ function createCommentaryService({
         ball: { ...ball },
         match: match ? { ...match } : null,
       };
+      if (
+        typeof activeClient.getCommentaryQuotaStatus === "function" &&
+        activeClient.getCommentaryQuotaStatus().bothExhausted
+      ) {
+        void saveFallback(job, "daily_quota_exhausted");
+        return { queued: true, fallback: true, reason: "both_credentials_exhausted" };
+      }
       if (
         typeof activeClient.getCooldownRemainingMs === "function" &&
         activeClient.getCooldownRemainingMs() > MAX_COMMENTARY_RETRY_WAIT_MS
@@ -549,6 +562,7 @@ function createCommentaryService({
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
     trackedKeys.clear();
+    finalizedKeys.clear();
   }
 
   function getStats() {
@@ -561,6 +575,7 @@ function createCommentaryService({
       dailyRequestBudget: activeClient.getMetrics?.().dailyRequestBudget ?? null,
       dailyRequestsUsed: activeClient.getMetrics?.().dailyRequestsUsed ?? null,
       dailyRequestsRemaining: activeClient.getMetrics?.().dailyRequestsRemaining ?? null,
+      commentaryQuota: activeClient.getCommentaryQuotaStatus?.() ?? null,
       shuttingDown,
     };
   }

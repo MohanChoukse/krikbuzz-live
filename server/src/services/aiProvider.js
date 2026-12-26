@@ -105,6 +105,13 @@ function getModuleDiagnostics({ extraQueueSizes = {} } = {}) {
       : fallbackUsable
         ? "ai_fallback"
         : "rule_based_only",
+    reason: bothExhausted ? "commentary_credentials_quota_limited" : null,
+    primaryCooldownRemainingMs: primaryCred?.cooldownRemainingMs || 0,
+    fallbackCooldownRemainingMs: fallbackCred?.cooldownRemainingMs || 0,
+    primaryQuotaStatus: primaryExhausted ? "quota_limited" : "available",
+    fallbackQuotaStatus: fallbackCred?.cooldownRemainingMs > 0
+      ? "quota_limited"
+      : fallbackCred?.configured ? "available" : "not_configured",
   };
 
   return {

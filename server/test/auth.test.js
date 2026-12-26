@@ -34,13 +34,16 @@ after(async () => {
   await mongoose.disconnect();
 });
 
-async function request(path, body, cookie, origin) {
+async function request(path, body, cookie, origin, bearerToken) {
   const headers = { "content-type": "application/json" };
   if (cookie) {
     headers.cookie = cookie;
   }
   if (origin) {
     headers.origin = origin;
+  }
+  if (bearerToken) {
+    headers.authorization = `Bearer ${bearerToken}`;
   }
 
   return fetch(`${baseUrl}${path}`, {
@@ -52,8 +55,9 @@ async function request(path, body, cookie, origin) {
 
 test("signup, login, current-user, and logout flow", async (t) => {
   let sessionCookie;
+  let bearerToken;
 
-  await t.test("signup creates a fan and sets an HttpOnly cookie", async () => {
+  await t.test("signup creates a fan, returns {token, user}, and sets an HttpOnly cookie", async () => {
     const response = await request("/signup", {
       name: "  Test User  ",
       email: testEmail.toUpperCase(),
@@ -67,9 +71,11 @@ test("signup, login, current-user, and logout flow", async (t) => {
     assert.equal(body.user.email, testEmail);
     assert.equal(body.user.role, "fan");
     assert.equal("passwordHash" in body.user, false);
-    assert.equal("token" in body, false);
+    assert.equal(typeof body.token, "string");
+    assert.ok(body.token.length > 20);
     assert.match(response.headers.get("set-cookie") || "", /HttpOnly/i);
     sessionCookie = response.headers.get("set-cookie").split(";")[0];
+    bearerToken = body.token;
 
     const storedUser = await User.findOne({ email: testEmail }).select(
       "+passwordHash",
@@ -133,7 +139,7 @@ test("signup, login, current-user, and logout flow", async (t) => {
     assert.equal(response.status, 403);
   });
 
-  await t.test("valid login succeeds and returns safe user data", async () => {
+  await t.test("valid login succeeds, returns {token, user}, and sets cookie", async () => {
     const response = await request("/login", {
       email: testEmail,
       password: "StrongPassword123",
@@ -143,8 +149,11 @@ test("signup, login, current-user, and logout flow", async (t) => {
     assert.equal(response.status, 200);
     assert.equal(body.user.email, testEmail);
     assert.equal("passwordHash" in body.user, false);
+    assert.equal(typeof body.token, "string");
+    assert.ok(body.token.length > 20);
     assert.match(response.headers.get("set-cookie") || "", /HttpOnly/i);
     sessionCookie = response.headers.get("set-cookie").split(";")[0];
+    bearerToken = body.token;
   });
 
   await t.test("incorrect password is rejected generically", async () => {
@@ -167,13 +176,22 @@ test("signup, login, current-user, and logout flow", async (t) => {
     assert.equal((await response.json()).message, "Invalid email or password.");
   });
 
-  await t.test("current-user endpoint accepts the session cookie", async () => {
-    const response = await request("/me", undefined, sessionCookie);
-    const body = await response.json();
+  await t.test("current-user endpoint accepts the session cookie and Authorization Bearer token", async () => {
+    const cookieRes = await request("/me", undefined, sessionCookie);
+    const cookieBody = await cookieRes.json();
 
-    assert.equal(response.status, 200);
-    assert.equal(body.user.email, testEmail);
-    assert.equal("passwordHash" in body.user, false);
+    assert.equal(cookieRes.status, 200);
+    assert.equal(cookieBody.user.email, testEmail);
+    assert.equal("passwordHash" in cookieBody.user, false);
+
+    const bearerRes = await request("/me", undefined, undefined, undefined, bearerToken);
+    const bearerBody = await bearerRes.json();
+    assert.equal(bearerRes.status, 200);
+    assert.equal(bearerBody.user.email, testEmail);
+    assert.equal("passwordHash" in bearerBody.user, false);
+
+    const badBearerRes = await request("/me", undefined, undefined, undefined, "invalid.jwt.token");
+    assert.equal(badBearerRes.status, 401);
   });
 
   await t.test("current-user endpoint rejects a missing cookie", async () => {

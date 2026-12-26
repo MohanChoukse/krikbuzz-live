@@ -13,12 +13,15 @@ const matchSummaryService = require("./services/matchSummaryService");
 const { scoreCompletedOver } = require("./services/predictionService");
 const simulatorService = require("./services/simulatorService");
 const websocketService = require("./services/websocketService");
+const { restorePersistedQuotaCooldowns } = require("./services/geminiQuotaPersistence");
 
 const port = process.env.PORT || 5000;
 
 async function startServer() {
   try {
     await connectDB();
+    const restoredQuotaCooldowns = await restorePersistedQuotaCooldowns();
+    console.log(`[GeminiQuota] Restored ${restoredQuotaCooldowns} active credential cooldown(s).`);
     await ensurePredictionCycleIndex();
     await bootstrapAdminFromEnv().catch((error) => {
       console.error("[AdminBootstrap] Startup check failed:", error?.name || "Error");

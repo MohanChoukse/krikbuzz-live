@@ -82,6 +82,72 @@ class GeminiQuotaCoordinator {
     this.groups = new Map();
     this.modules = new Map();
     this.inFlightByKey = new Map();
+    this.credentialCooldowns = new Map();
+    this.credentialTails = new Map();
+  }
+
+  getCredentialKey(credentialLabel, quotaGroup, model) {
+    return `${credentialLabel}:${quotaGroup}:${model}`;
+  }
+
+  getCredentialCooldown(credentialLabel, quotaGroup, model) {
+    const key = this.getCredentialKey(credentialLabel, quotaGroup, model);
+    const entry = this.credentialCooldowns.get(key);
+    if (!entry) return { remainingMs: 0, quotaCategory: null, cooldownSource: null };
+    const remainingMs = entry.cooldownUntil - this.now();
+    if (remainingMs <= 0) {
+      this.credentialCooldowns.delete(key);
+      return { remainingMs: 0, quotaCategory: null, cooldownSource: null };
+    }
+    return { ...entry, remainingMs };
+  }
+
+  restoreCredentialCooldown(entry) {
+    if (!entry?.credentialLabel || !entry?.quotaGroup || !entry?.model) return;
+    const cooldownUntil = Number(entry.cooldownUntil);
+    if (!Number.isFinite(cooldownUntil) || cooldownUntil <= this.now()) return;
+    const key = this.getCredentialKey(entry.credentialLabel, entry.quotaGroup, entry.model);
+    this.credentialCooldowns.set(key, { ...entry, cooldownUntil });
+    const remainingMs = cooldownUntil - this.now();
+    this.setGroupCooldown(entry.quotaGroup, remainingMs, {
+      cooldownSource: entry.cooldownSource,
+      quotaCategory: entry.quotaCategory,
+    });
+  }
+
+  async setCredentialCooldown(entry, persist) {
+    const cooldownUntil = this.now() + Math.min(
+      clampCooldownMs(entry.retryAfterMs),
+      Number.MAX_SAFE_INTEGER - this.now(),
+    );
+    const value = {
+      credentialLabel: entry.credentialLabel,
+      quotaGroup: entry.quotaGroup,
+      model: entry.model,
+      quotaCategory: entry.quotaCategory || null,
+      cooldownSource: entry.cooldownSource || null,
+      cooldownUntil,
+    };
+    this.restoreCredentialCooldown(value);
+    if (typeof persist === "function") {
+      await persist(value);
+    }
+    return value;
+  }
+
+  async executeCredentialExclusive(credentialLabel, quotaGroup, model, task) {
+    const key = this.getCredentialKey(credentialLabel, quotaGroup, model);
+    const previous = this.credentialTails.get(key) || Promise.resolve();
+    let release;
+    const turn = new Promise((resolve) => { release = resolve; });
+    this.credentialTails.set(key, turn);
+    await previous.catch(() => {});
+    try {
+      return await task();
+    } finally {
+      release();
+      if (this.credentialTails.get(key) === turn) this.credentialTails.delete(key);
+    }
   }
 
   getOrCreateGroup(groupName = DEFAULT_SHARED_QUOTA_GROUP) {
@@ -490,6 +556,8 @@ class GeminiQuotaCoordinator {
     this.groups.clear();
     this.modules.clear();
     this.inFlightByKey.clear();
+    this.credentialCooldowns.clear();
+    this.credentialTails.clear();
   }
 }
 

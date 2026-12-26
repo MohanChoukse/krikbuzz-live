@@ -5,11 +5,13 @@ const crypto = require("node:crypto");
 const { test } = require("node:test");
 const bcrypt = require("bcryptjs");
 const mongoose = require("mongoose");
+const { WebSocket } = require("ws");
 const app = require("../src/app");
 const connectDB = require("../src/config/db");
 const Ball = require("../src/models/Ball");
 const ChatMessage = require("../src/models/ChatMessage");
 const Commentary = require("../src/models/Commentary");
+const GeminiQuotaState = require("../src/models/GeminiQuotaState");
 const Match = require("../src/models/Match");
 const MatchSummary = require("../src/models/MatchSummary");
 const SequenceCounter = require("../src/models/SequenceCounter");
@@ -24,10 +26,12 @@ const {
 } = require("../src/services/commentaryService");
 const { createGeminiClient } = require("../src/services/geminiClient");
 const { GeminiQuotaCoordinator } = require("../src/services/geminiQuotaCoordinator");
+const { restorePersistedQuotaCooldowns } = require("../src/services/geminiQuotaPersistence");
 const { DEMO_MATCH_TEMPLATE } = require("../src/services/matchService");
 const { createMatchSummaryService } = require("../src/services/matchSummaryService");
 const { createModerationService } = require("../src/services/moderationService");
 const { MatchSimulatorService } = require("../src/services/simulatorService");
+const { MatchWebSocketService } = require("../src/services/websocketService");
 const { AUTH_COOKIE_NAME, createAuthToken } = require("../src/utils/auth");
 
 function dailyQuota429(retryDelay = "72705s") {
@@ -57,6 +61,7 @@ test("Both Commentary Primary and Fallback exhausted: zero repeat Gemini calls, 
     Ball.init(),
     ChatMessage.init(),
     Commentary.init(),
+    GeminiQuotaState.init(),
     Match.init(),
     MatchSummary.init(),
     SequenceCounter.init(),
@@ -84,8 +89,22 @@ test("Both Commentary Primary and Fallback exhausted: zero repeat Gemini calls, 
   const server = app.listen(0, "127.0.0.1");
   await new Promise((r) => server.once("listening", r));
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const wsService = new MatchWebSocketService({ logger: { error() {} } });
+  wsService.attach(server);
+  const wsClient = new WebSocket(`ws://127.0.0.1:${server.address().port}/ws?matchId=${matchId}`);
+  const wsEvents = [];
+  wsClient.on("message", (data) => {
+    const payload = JSON.parse(data.toString());
+    if (payload.type === "commentary") wsEvents.push(payload);
+  });
+  await new Promise((resolve, reject) => {
+    wsClient.once("open", resolve);
+    wsClient.once("error", reject);
+  });
 
   t.after(async () => {
+    wsClient.close();
+    await wsService.close();
     server.closeAllConnections?.();
     await new Promise((r) => server.close(r));
     await Promise.all([
@@ -96,6 +115,7 @@ test("Both Commentary Primary and Fallback exhausted: zero repeat Gemini calls, 
       MatchSummary.deleteMany({ matchId }),
       SequenceCounter.deleteOne({ _id: getCounterKey(matchId) }),
       User.deleteOne({ email: adminEmail }),
+      GeminiQuotaState.deleteMany({ quotaGroup: { $in: ["proj-primary", "proj-fallback", "expired-probe"] } }),
     ]);
     await mongoose.disconnect();
   });
@@ -122,6 +142,55 @@ test("Both Commentary Primary and Fallback exhausted: zero repeat Gemini calls, 
   assert.equal(firstTry.statusCode, 429);
   assert.equal(networkCalls, 2);
 
+  // Simulate process restart: restore persisted, per-credential provider cooldowns.
+  const restoredCoordinator = new GeminiQuotaCoordinator();
+  assert.equal(await restorePersistedQuotaCooldowns({
+    coordinator: restoredCoordinator,
+    quotaGroups: ["proj-primary", "proj-fallback"],
+  }), 2);
+  let postRestartCalls = 0;
+  const restartedClient = createCommentaryFailoverClient({
+    coordinator: restoredCoordinator,
+    getApiKey: () => "primary-key-test",
+    getFallbackApiKey: () => "fallback-key-test",
+    quotaGroup: "proj-primary",
+    fallbackQuotaGroup: "proj-fallback",
+    maxRetries: 0,
+    logger: { error() {} },
+    fetchImpl: async () => { postRestartCalls += 1; return dailyQuota429("72705s"); },
+  });
+  const restoredResult = await restartedClient.generateText({ prompt: "after restart" });
+  assert.equal(restoredResult.ok, false);
+  assert.equal(restoredResult.cooldownActive, true);
+  assert.equal(postRestartCalls, 0);
+  assert.equal(restartedClient.getCommentaryQuotaStatus().bothExhausted, true);
+
+  await GeminiQuotaState.create({
+    credentialLabel: "Expired Probe",
+    quotaGroup: "expired-probe",
+    model: "gemini-3.5-flash-lite",
+    quotaCategory: "daily_quota",
+    cooldownSource: "provider",
+    cooldownUntil: new Date(Date.now() - 1000),
+  });
+  await restorePersistedQuotaCooldowns({ coordinator: restoredCoordinator, quotaGroups: ["expired-probe"] });
+  let safeProbeCalls = 0;
+  const expiredProbe = createGeminiClient({
+    moduleName: "expired_probe",
+    credentialLabel: "Expired Probe",
+    coordinator: restoredCoordinator,
+    quotaGroup: "expired-probe",
+    getApiKey: () => "expired-probe-test",
+    maxRetries: 0,
+    logger: { error() {} },
+    fetchImpl: async () => {
+      safeProbeCalls += 1;
+      return { ok: true, json: async () => ({ candidates: [{ content: { parts: [{ text: "safe probe" }] } }] }) };
+    },
+  });
+  assert.equal((await expiredProbe.generateText({ prompt: "probe after expiry" })).ok, true);
+  assert.equal(safeProbeCalls, 1);
+
   // 2. Subsequent calls must NOT hit network while under 72,705s cooldown!
   const secondTry = await failoverClient.generateText({ prompt: "ball 2" });
   assert.equal(secondTry.ok, false);
@@ -143,9 +212,13 @@ test("Both Commentary Primary and Fallback exhausted: zero repeat Gemini calls, 
   assert.ok(credMetrics[1].cooldownRemainingSeconds > 72000);
 
   // 5. Commentary service + live simulator fast-paths to [Rule-based] with zero AI wait
+  const commentaryEvents = [];
   const commService = createCommentaryService({
     aiClient: failoverClient,
-    eventPublisher: () => {},
+    eventPublisher: (id, payload) => {
+      commentaryEvents.push({ id, payload });
+      wsService.publishEvent(id, payload);
+    },
     enableRuleBasedFallback: true,
     maxAttempts: 1,
     minIntervalMs: 5000, // Even with 5s pacing, cooldown fast-path skips pacing!
@@ -155,8 +228,9 @@ test("Both Commentary Primary and Fallback exhausted: zero repeat Gemini calls, 
   sim.setOnBallPersisted(({ ball, match }) => commService.enqueueBall({ ball, match }));
 
   const t0 = Date.now();
-  await sim.step(matchId, { outcomeGenerator: () => ({ runs: 4, extras: 0, extraType: "none", wicket: false }) });
-  await sim.step(matchId, { outcomeGenerator: () => ({ runs: 1, extras: 0, extraType: "none", wicket: false }) });
+  const firstBall = await sim.step(matchId, { outcomeGenerator: () => ({ runs: 4, extras: 0, extraType: "none", wicket: false }) });
+  const secondBall = await sim.step(matchId, { outcomeGenerator: () => ({ runs: 1, extras: 0, extraType: "none", wicket: false }) });
+  assert.equal(commService.enqueueBall({ ball: firstBall.ball, match: firstBall.match }).reason, "duplicate");
   await commService.waitForIdle(2000);
   assert.ok(Date.now() - t0 < 2500);
   assert.equal(networkCalls, 2); // Still ZERO additional Gemini calls!
@@ -169,6 +243,23 @@ test("Both Commentary Primary and Fallback exhausted: zero repeat Gemini calls, 
     fallbackCount: 0,
     ruleBasedCount: 2,
   });
+  const fallbackRows = await Commentary.find({ matchId }).sort({ seq: 1 }).lean();
+  assert.equal(fallbackRows.length, 2);
+  assert.deepEqual(fallbackRows.map((row) => row.seq), [1, 2]);
+  assert.ok(fallbackRows.every((row) => row.status === "failed" && row.text === "" && row.isFallback && row.fallbackText));
+  assert.ok(fallbackRows.every((row) => row.cycleNumber === 1 && row.innings === 1));
+  assert.deepEqual(commentaryEvents.map(({ payload }) => payload.seq).sort((a, b) => a - b), [1, 2]);
+  assert.ok(commentaryEvents.every(({ payload }) => payload.type === "commentary" && payload.isFallback && payload.text === ""));
+  const wsDeadline = Date.now() + 2000;
+  while (wsEvents.length < 2 && Date.now() < wsDeadline) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(wsEvents.map((payload) => payload.seq).sort((a, b) => a - b), [1, 2]);
+  assert.ok(wsEvents.every((payload) => payload.isFallback && payload.fallbackText && payload.status === "failed"));
+  const fallbackApi = await fetch(`${baseUrl}/api/matches/${matchId}/commentary?limit=10&order=asc`);
+  const fallbackApiBody = await fallbackApi.json();
+  assert.equal(fallbackApiBody.commentary[0].fallbackText, fallbackRows[0].fallbackText);
+  assert.equal(fallbackApiBody.commentary[0].status, "failed");
+  assert.equal(fallbackApiBody.stats.completedCount, 0);
+  assert.equal(fallbackApiBody.stats.ruleBasedCount, 2);
 
   // 6. Ask Match keeps deterministic answers working and fails cleanly on AI questions
   const exhaustedClient = createGeminiClient({

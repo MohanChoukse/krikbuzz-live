@@ -191,8 +191,10 @@ function createGeminiClient({
   random = Math.random,
   logger = console,
   tag = "Gemini",
+  credentialLabel = null,
 } = {}) {
   const effectiveModuleName = moduleName || tag.toLowerCase();
+  const safeCredentialLabel = credentialLabel || effectiveModuleName;
   const endpointPath = `/${GEMINI_API_VERSION}/models/${encodeURIComponent(model)}:generateContent`;
   const endpointUrl = `${GEMINI_API_ORIGIN}${endpointPath}`;
   let invalidCredential = false;
@@ -227,11 +229,23 @@ function createGeminiClient({
 
   function getCooldownRemainingMs() {
     if (coordinator) {
-      return coordinator.getGroupCooldownRemainingMs(quotaGroup);
+      return Math.max(
+        coordinator.getGroupCooldownRemainingMs(quotaGroup),
+        coordinator.getCredentialCooldown(safeCredentialLabel, quotaGroup, model).remainingMs,
+      );
     }
     const until = cooldownStore.get(model) || 0;
     const remaining = until - now();
     return remaining > 0 ? remaining : 0;
+  }
+
+  function getCooldownMetadata() {
+    if (!coordinator) return { quotaCategory: null, cooldownSource: null };
+    const credential = coordinator.getCredentialCooldown(safeCredentialLabel, quotaGroup, model);
+    if (credential.remainingMs > 0) {
+      return { quotaCategory: credential.quotaCategory, cooldownSource: credential.cooldownSource };
+    }
+    return coordinator.getGroupCooldownMetadata(quotaGroup);
   }
 
   function setCooldown(delayMs) {
@@ -346,7 +360,21 @@ function createGeminiClient({
           ? Math.max(1, Math.ceil(retryAfterMs / 1000))
           : null;
 
-        if (response.status === 429 && retryAfterMs && !coordinator) {
+        if (response.status === 429 && retryAfterMs && coordinator) {
+          const { persistCredentialCooldown } = require("./geminiQuotaPersistence");
+          try {
+            await coordinator.setCredentialCooldown(
+              { credentialLabel: safeCredentialLabel, quotaGroup, model, retryAfterMs, quotaCategory, cooldownSource },
+              persistCredentialCooldown,
+            );
+          } catch (persistenceError) {
+            logger.error(`[${tag}] Quota cooldown persistence failed.`, {
+              module: effectiveModuleName,
+              model,
+              error: persistenceError?.name || "Error",
+            });
+          }
+        } else if (response.status === 429 && retryAfterMs && !coordinator) {
           setCooldown(retryAfterMs);
         }
 
@@ -554,6 +582,29 @@ function createGeminiClient({
       }
     }
 
+    const credentialCooldown = coordinator?.getCredentialCooldown(
+      safeCredentialLabel,
+      quotaGroup,
+      model,
+    );
+    if (credentialCooldown?.remainingMs > 0) {
+      const retryAfterSeconds = Math.max(1, Math.ceil(credentialCooldown.remainingMs / 1000));
+      return {
+        ok: false,
+        provider: "gemini",
+        moduleName: effectiveModuleName,
+        statusCode: 429,
+        errorCode: "rate_limited",
+        retryable: true,
+        retryAfterMs: credentialCooldown.remainingMs,
+        retryAfterSeconds,
+        quotaCategory: credentialCooldown.quotaCategory,
+        cooldownSource: credentialCooldown.cooldownSource,
+        cooldownActive: true,
+        message: `AI credential is temporarily rate-limited. Please try again in ${retryAfterSeconds}s.`,
+      };
+    }
+
     // Shared cooldown guard (prevents retry storms across modules in the same project quota group)
     const remainingCooldownMs = getCooldownRemainingMs();
     if (remainingCooldownMs > 0) {
@@ -620,7 +671,12 @@ function createGeminiClient({
         quotaGroup,
         priority,
         dedupeKey: params.dedupeKey || null,
-        task: () => runWithGuards(params),
+        task: () => coordinator.executeCredentialExclusive(
+          safeCredentialLabel,
+          quotaGroup,
+          model,
+          () => runWithGuards(params),
+        ),
       });
     }
     return runWithGuards(params);
@@ -722,6 +778,7 @@ function createGeminiClient({
     isKeyConfigured,
     generateText,
     getCooldownRemainingMs,
+    getCooldownMetadata,
     getMetrics,
     checkHealth,
   };

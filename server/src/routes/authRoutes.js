@@ -52,6 +52,7 @@ function setAuthCookie(res, userId) {
     ...getAuthCookieOptions(),
     maxAge: TOKEN_LIFETIME_SECONDS * 1000,
   });
+  return token;
 }
 
 router.post("/signup", signupLimiter, requireSameOrigin, async (req, res) => {
@@ -94,10 +95,11 @@ router.post("/signup", signupLimiter, requireSameOrigin, async (req, res) => {
       passwordHash,
     });
 
-    setAuthCookie(res, user._id);
+    const token = setAuthCookie(res, user._id);
     return res.status(201).json({
       success: true,
       message: "Account created successfully.",
+      token,
       user: toPublicUser(user),
     });
   } catch (error) {
@@ -146,10 +148,11 @@ router.post("/login", loginLimiter, requireSameOrigin, async (req, res) => {
       .json({ success: false, message: "Invalid email or password." });
   }
 
-  setAuthCookie(res, user._id);
+  const token = setAuthCookie(res, user._id);
   return res.json({
     success: true,
     message: "Login successful.",
+    token,
     user: toPublicUser(user),
   });
 });

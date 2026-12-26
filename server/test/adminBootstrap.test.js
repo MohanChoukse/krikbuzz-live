@@ -10,7 +10,37 @@ const connectDB = require("../src/config/db");
 const User = require("../src/models/User");
 const { bootstrapAdminFromEnv } = require("../src/services/adminBootstrapService");
 
-test("Admin bootstrap, public signup role guard, and /api/admin/ai/metrics authorization", async (t) => {
+function createInMemoryUserModel(initialUsers = []) {
+  const users = [...initialUsers];
+  return {
+    users,
+    async exists(filter) {
+      return users.some((u) => Object.entries(filter).every(([k, v]) => u[k] === v));
+    },
+    findOne(filter) {
+      const match = users.find((u) => Object.entries(filter).every(([k, v]) => u[k] === v)) || null;
+      return {
+        select() {
+          return {
+            async lean() {
+              return match ? { ...match } : null;
+            },
+          };
+        },
+      };
+    },
+    async create(doc) {
+      const created = {
+        _id: crypto.randomUUID(),
+        ...doc,
+      };
+      users.push(created);
+      return created;
+    },
+  };
+}
+
+test("Admin bootstrap (isolated mock), public signup role guard, Bearer auth, and /api/admin/ai/metrics authorization", async (t) => {
   await connectDB();
   await User.init();
 
@@ -34,26 +64,73 @@ test("Admin bootstrap, public signup role guard, and /api/admin/ai/metrics autho
     await mongoose.disconnect();
   });
 
-  // 1. Skips safely when ADMIN_EMAIL / ADMIN_PASSWORD are not set
-  const skipped = await bootstrapAdminFromEnv({ env: {}, logger: captureLogger });
+  const adminEmail = `adm-boot-${crypto.randomUUID().slice(0, 8)}@example.com`;
+  const adminPassword = `AdminPass-${crypto.randomUUID().slice(0, 8)}!`;
+  const fanEmail = `fan-keep-${crypto.randomUUID().slice(0, 8)}@example.com`;
+  createdEmails.push(adminEmail, fanEmail);
+
+  // 1. Isolated bootstrap unit checks (completely independent of live MongoDB Atlas admin state)
+  const mockModel = createInMemoryUserModel([
+    { _id: "fan-1", name: "Existing Fan", email: fanEmail, role: "fan" },
+  ]);
+
+  const skipped = await bootstrapAdminFromEnv({
+    env: {},
+    userModel: mockModel,
+    logger: captureLogger,
+  });
   assert.equal(skipped.status, "skipped");
   assert.equal(skipped.reason, "env_not_configured");
 
-  // 2. Rejects weak password without creating user
-  const adminEmail = `adm-boot-${crypto.randomUUID().slice(0, 8)}@example.com`;
-  const adminPassword = `AdminPass-${crypto.randomUUID().slice(0, 8)}!`;
-  createdEmails.push(adminEmail);
-
   const weakRes = await bootstrapAdminFromEnv({
     env: { ADMIN_EMAIL: adminEmail, ADMIN_PASSWORD: "short" },
+    userModel: mockModel,
     logger: captureLogger,
   });
   assert.equal(weakRes.status, "invalid");
   assert.equal(weakRes.reason, "invalid_password");
 
-  // 3. Preserves existing fan account with same email (does not overwrite/promote silently)
-  const fanEmail = `fan-keep-${crypto.randomUUID().slice(0, 8)}@example.com`;
-  createdEmails.push(fanEmail);
+  // Existing fan account with ADMIN_EMAIL is preserved and never overwritten
+  const preserveRes = await bootstrapAdminFromEnv({
+    env: { ADMIN_EMAIL: fanEmail, ADMIN_PASSWORD: adminPassword },
+    userModel: mockModel,
+    logger: captureLogger,
+  });
+  assert.equal(preserveRes.status, "skipped");
+  assert.equal(preserveRes.reason, "email_already_exists");
+  assert.equal(mockModel.users[0].role, "fan");
+
+  // Creates initial admin with bcrypt hash when no admin exists
+  const created = await bootstrapAdminFromEnv({
+    env: {
+      ADMIN_EMAIL: adminEmail,
+      ADMIN_PASSWORD: adminPassword,
+      ADMIN_NAME: "Bootstrap Admin",
+    },
+    userModel: mockModel,
+    logger: captureLogger,
+  });
+  assert.equal(created.status, "created");
+  assert.equal(created.role, "admin");
+  const createdMockUser = mockModel.users.find((u) => u.email === adminEmail);
+  assert.ok(createdMockUser);
+  assert.match(createdMockUser.passwordHash, /^\$2[aby]\$/);
+
+  // Idempotent second run skips without overwriting
+  const secondRun = await bootstrapAdminFromEnv({
+    env: { ADMIN_EMAIL: adminEmail, ADMIN_PASSWORD: adminPassword },
+    userModel: mockModel,
+    logger: captureLogger,
+  });
+  assert.equal(secondRun.status, "skipped");
+  assert.equal(secondRun.reason, "admin_already_exists");
+
+  // Ensure no secrets/passwords/emails appear in bootstrap logs
+  const logText = logs.join("\n");
+  assert.equal(logText.includes(adminPassword), false);
+  assert.equal(logText.includes(adminEmail), false);
+
+  // 2. Real Express RBAC checks using isolated test users (never touching real Atlas admins)
   const fanSignup = await fetch(`${baseUrl}/api/auth/signup`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -67,62 +144,28 @@ test("Admin bootstrap, public signup role guard, and /api/admin/ai/metrics autho
   assert.equal(fanSignup.status, 201);
   const fanBody = await fanSignup.json();
   assert.equal(fanBody.user.role, "fan");
-  const fanCookie = fanSignup.headers.getSetCookie()[0].split(";")[0];
+  assert.equal(typeof fanBody.token, "string");
 
-  const preserveRes = await bootstrapAdminFromEnv({
-    env: { ADMIN_EMAIL: fanEmail, ADMIN_PASSWORD: adminPassword },
-    logger: captureLogger,
+  const hash = await bcrypt.hash(adminPassword, 12);
+  await User.create({
+    name: "Isolated Test Admin",
+    email: adminEmail,
+    passwordHash: hash,
+    role: "admin",
   });
-  assert.equal(preserveRes.status, "skipped");
-  assert.equal(preserveRes.reason, "email_already_exists");
-  const fanStillFan = await User.findOne({ email: fanEmail }).lean();
-  assert.equal(fanStillFan.role, "fan");
 
-  // 4. Creates admin cleanly when no admin exists (or uses isolated mock if an admin already exists in DB)
-  const existingRealAdmin = await User.exists({ role: "admin" });
-  if (!existingRealAdmin) {
-    const created = await bootstrapAdminFromEnv({
-      env: {
-        ADMIN_EMAIL: adminEmail,
-        ADMIN_PASSWORD: adminPassword,
-        ADMIN_NAME: "Bootstrap Admin",
-      },
-      logger: captureLogger,
-    });
-    assert.equal(created.status, "created");
-    assert.equal(created.role, "admin");
-
-    // Idempotent second run skips without overwriting
-    const secondRun = await bootstrapAdminFromEnv({
-      env: { ADMIN_EMAIL: adminEmail, ADMIN_PASSWORD: adminPassword },
-      logger: captureLogger,
-    });
-    assert.equal(secondRun.status, "skipped");
-    assert.equal(secondRun.reason, "admin_already_exists");
-  } else {
-    // Create an isolated test admin directly for login/endpoint verification without touching existing admin
-    const hash = await bcrypt.hash(adminPassword, 12);
-    await User.create({
-      name: "Test Admin",
-      email: adminEmail,
-      passwordHash: hash,
-      role: "admin",
-    });
-  }
-
-  // Ensure no secrets/passwords/emails appear in bootstrap logs
-  const logText = logs.join("\n");
-  assert.equal(logText.includes(adminPassword), false);
-  assert.equal(logText.includes(adminEmail), false);
-
-  // 5. Fan is rejected (403) and unauthenticated is rejected (401) on /api/admin/ai/metrics
+  // Unauthenticated (401) & Fan Bearer token (403) are rejected on /api/admin/ai/metrics
   assert.equal((await fetch(`${baseUrl}/api/admin/ai/metrics`)).status, 401);
   assert.equal(
-    (await fetch(`${baseUrl}/api/admin/ai/metrics`, { headers: { cookie: fanCookie } })).status,
+    (
+      await fetch(`${baseUrl}/api/admin/ai/metrics`, {
+        headers: { authorization: `Bearer ${fanBody.token}` },
+      })
+    ).status,
     403,
   );
 
-  // 6. Admin can log in via /api/auth/login and access /api/admin/ai/metrics (200)
+  // Admin can log in via /api/auth/login and access /api/admin/ai/metrics via cookie & Bearer token
   const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -131,13 +174,18 @@ test("Admin bootstrap, public signup role guard, and /api/admin/ai/metrics autho
   assert.equal(loginRes.status, 200);
   const loginBody = await loginRes.json();
   assert.equal(loginBody.user.role, "admin");
+  assert.equal(typeof loginBody.token, "string");
   const adminCookie = loginRes.headers.getSetCookie()[0].split(";")[0];
 
-  const metricsRes = await fetch(`${baseUrl}/api/admin/ai/metrics`, {
-    headers: { cookie: adminCookie },
-  });
-  assert.equal(metricsRes.status, 200);
-  const metricsBody = await metricsRes.json();
+  const [cookieMetrics, bearerMetrics] = await Promise.all([
+    fetch(`${baseUrl}/api/admin/ai/metrics`, { headers: { cookie: adminCookie } }),
+    fetch(`${baseUrl}/api/admin/ai/metrics`, {
+      headers: { authorization: `Bearer ${loginBody.token}` },
+    }),
+  ]);
+  assert.equal(cookieMetrics.status, 200);
+  assert.equal(bearerMetrics.status, 200);
+  const metricsBody = await bearerMetrics.json();
   assert.equal(metricsBody.success, true);
   assert.equal(Array.isArray(metricsBody.modules), true);
   assert.equal(metricsBody.modules.length, 4);

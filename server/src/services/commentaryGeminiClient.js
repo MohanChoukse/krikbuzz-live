@@ -19,6 +19,10 @@ function resolveCommentaryGeminiKey() {
   return process.env[KEY_ENV_VAR] || "";
 }
 
+function resolveCommentaryFallbackGeminiKey() {
+  return process.env[FALLBACK_KEY_ENV_VAR] || "";
+}
+
 function createCommentaryGeminiClient(options = {}) {
   const model =
     options.model ||
@@ -35,6 +39,7 @@ function createCommentaryGeminiClient(options = {}) {
     moduleName: options.moduleName || MODULE_NAME,
     tag: options.tag || "CommentaryGemini",
     getApiKey: options.getApiKey || resolveCommentaryGeminiKey,
+    credentialLabel: options.credentialLabel || "Commentary Primary",
     model,
     priority: options.priority ?? DEFAULT_PRIORITY,
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
@@ -68,7 +73,8 @@ function createCommentaryFailoverClient(options = {}) {
     ...options,
     moduleName: "commentary_fallback",
     tag: "CommentaryFallbackGemini",
-    getApiKey: options.getFallbackApiKey || (() => process.env[FALLBACK_KEY_ENV_VAR] || ""),
+    getApiKey: options.getFallbackApiKey || resolveCommentaryFallbackGeminiKey,
+    credentialLabel: "Commentary Fallback",
     model: fallbackModel,
     quotaGroup: fallbackResolved.quotaGroup,
     quotaGroupEnvVar: FALLBACK_QUOTA_GROUP_ENV_VAR,
@@ -173,7 +179,7 @@ function createCommentaryFailoverClient(options = {}) {
           projectNumberConfigured: primary.projectNumberConfigured,
           cooldownRemainingMs: pCooldownMs,
           cooldownRemainingSeconds: pCooldownMs > 0 ? Math.ceil(pCooldownMs / 1000) : 0,
-          quotaCategory: pMetrics.lastQuotaCategory || null,
+          quotaCategory: primary.getCooldownMetadata().quotaCategory || pMetrics.lastQuotaCategory || null,
           ...pMetrics,
         },
         {
@@ -185,10 +191,27 @@ function createCommentaryFailoverClient(options = {}) {
           projectNumberConfigured: fallbackResolved.projectNumberConfigured,
           cooldownRemainingMs: fCooldownMs,
           cooldownRemainingSeconds: fCooldownMs > 0 ? Math.ceil(fCooldownMs / 1000) : 0,
-          quotaCategory: fMetrics.lastQuotaCategory || null,
+          quotaCategory: fallback.getCooldownMetadata().quotaCategory || fMetrics.lastQuotaCategory || null,
           ...fMetrics,
         },
       ];
+    },
+    getCommentaryQuotaStatus() {
+      const credentials = this.getCredentialMetrics();
+      const primaryStatus = credentials[0];
+      const fallbackStatus = credentials[1];
+      const primaryExhausted = primaryStatus.cooldownRemainingMs > 0;
+      const fallbackExhausted = fallbackStatus.configured && fallbackStatus.cooldownRemainingMs > 0;
+      const fallbackUsable = fallbackStatus.configured &&
+        fallbackStatus.quotaGroup !== primaryStatus.quotaGroup && !fallbackExhausted;
+      const bothExhausted = primaryExhausted && !fallbackUsable;
+      return {
+        primary: { exhausted: primaryExhausted, cooldownRemainingMs: primaryStatus.cooldownRemainingMs, quotaCategory: primaryStatus.quotaCategory },
+        fallback: { configured: fallbackStatus.configured, exhausted: fallbackExhausted, cooldownRemainingMs: fallbackStatus.cooldownRemainingMs, quotaCategory: fallbackStatus.quotaCategory },
+        bothExhausted,
+        mode: bothExhausted ? "rule_based_only" : primaryExhausted ? "ai_fallback" : "ai_primary",
+        reason: bothExhausted ? "both_commentary_credentials_quota_limited" : null,
+      };
     },
   };
 }
@@ -201,4 +224,5 @@ module.exports.KEY_ENV_VAR = KEY_ENV_VAR;
 module.exports.MODULE_NAME = MODULE_NAME;
 module.exports.createCommentaryGeminiClient = createCommentaryGeminiClient;
 module.exports.createCommentaryFailoverClient = createCommentaryFailoverClient;
+module.exports.resolveCommentaryFallbackGeminiKey = resolveCommentaryFallbackGeminiKey;
 module.exports.resolveCommentaryGeminiKey = resolveCommentaryGeminiKey;

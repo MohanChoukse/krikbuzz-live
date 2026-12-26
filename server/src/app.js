@@ -8,11 +8,15 @@ const matchRoutes = require("./routes/matchRoutes");
 const { getAIHealthStatus, MODULE_DEFINITIONS } = require("./services/aiProvider");
 
 const app = express();
+const configuredClientOrigin = new URL(
+  process.env.CLIENT_URL || "http://localhost:5173",
+).origin;
 
+app.set("trust proxy", 1);
 app.use(helmet());
 app.use(
   cors({
-    origin: process.env.CLIENT_URL || "http://localhost:5173",
+    origin: configuredClientOrigin,
     credentials: true,
   }),
 );
