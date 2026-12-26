@@ -28,6 +28,14 @@ input {
 }
 
 button,
+a,
+input,
+textarea,
+select {
+  min-height: 42px;
+}
+
+button,
 a {
   -webkit-tap-highlight-color: transparent;
 }
@@ -47,4 +55,89 @@ select:focus-visible {
 
 #root {
   min-height: 100vh;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+.pwa-status-stack {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+}
+
+.pwa-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 18px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.pwa-banner-offline {
+  background: #42240c;
+  color: #fde8c8;
+  border-bottom: 1px solid #6b3c14;
+}
+
+.pwa-banner-update {
+  background: #14221d;
+  color: #f4f6ed;
+  border-bottom: 1px solid #2b4239;
+}
+
+.pwa-banner-install {
+  background: #eef6db;
+  color: #17211d;
+  border-bottom: 1px solid #cfe0a8;
+}
+
+.pwa-banner-help {
+  background: #f7f8f5;
+  color: #3a463f;
+  border-bottom: 1px solid #dfe4dc;
+  font-weight: 500;
+}
+
+.pwa-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.pwa-banner-btn {
+  min-height: 44px;
+  border: 0;
+  border-radius: 999px;
+  padding: 6px 14px;
+  background: #c6f64e;
+  color: #14221d;
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.pwa-banner-link {
+  min-height: 44px;
+  border: 1px solid #b8c4b4;
+  border-radius: 999px;
+  padding: 5px 12px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
 }

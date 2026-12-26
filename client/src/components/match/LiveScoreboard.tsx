@@ -51,6 +51,7 @@ export function LiveScoreboard({ match }: LiveScoreboardProps) {
         <div
           aria-label={`${match.battingTeam} ${match.score} for ${match.wickets} in ${match.currentOver} overs`}
           className="scoreboard-score"
+          role="group"
         >
           <span className="score-figures">
             {match.score}/{match.wickets}

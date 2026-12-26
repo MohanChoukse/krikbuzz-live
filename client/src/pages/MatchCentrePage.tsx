@@ -9,6 +9,7 @@ import { FanChat } from '../components/match/FanChat'
 import { LeaderboardCard } from '../components/match/LeaderboardCard'
 import { LiveScoreboard } from '../components/match/LiveScoreboard'
 import { MatchHeader } from '../components/match/MatchHeader'
+import { NotificationSettingsCard } from '../components/match/NotificationSettingsCard'
 import { OverPredictionCard } from '../components/match/OverPredictionCard'
 import { RecentBalls } from '../components/match/RecentBalls'
 import { useMatchWebSocket } from '../hooks/useMatchWebSocket'
@@ -24,6 +25,11 @@ import {
   fetchMatchBalls,
   mergeBallsBySeq,
 } from '../lib/matchesApi'
+import {
+  loadOfflineMatchSnapshot,
+  saveOfflineMatchSnapshot,
+} from '../lib/pwa'
+import { getLiveBallAnnouncement } from '../lib/liveAnnouncement'
 import '../styles/matchCentre.css'
 import type {
   AIProviderStatus,
@@ -88,6 +94,7 @@ export function MatchCentrePage() {
   const [isRefreshing, setIsRefreshing] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [refreshError, setRefreshError] = useState<string | null>(null)
+  const [offlineSnapshotAt, setOfflineSnapshotAt] = useState<string | null>(null)
   const [isNotFound, setIsNotFound] = useState(false)
   const [wsInitialSeq, setWsInitialSeq] = useState<number | null>(null)
 
@@ -96,6 +103,9 @@ export function MatchCentrePage() {
   const [chatError, setChatError] = useState<string | null>(null)
 
   const [myPredictions, setMyPredictions] = useState<PredictionRecord[]>([])
+  const [isPredictionsLoading, setIsPredictionsLoading] = useState(false)
+  const [predictionsError, setPredictionsError] = useState<string | null>(null)
+  const [liveAnnouncement, setLiveAnnouncement] = useState('')
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([])
   const [leaderboardScope, setLeaderboardScope] = useState<'current' | 'all'>(
     'current',
@@ -113,12 +123,26 @@ export function MatchCentrePage() {
   const [commentaryError, setCommentaryError] = useState<string | null>(null)
 
   const activeMatchIdRef = useRef(matchId)
+
+  useEffect(() => {
+    if (match && !offlineSnapshotAt) {
+      saveOfflineMatchSnapshot(matchId, match)
+    }
+  }, [match, matchId, offlineSnapshotAt])
   const lastSeqRef = useRef(0)
   const matchRefreshTimerRef = useRef<number | null>(null)
   const hasLoadedLeaderboardRef = useRef(false)
   const activeCycleNumberRef = useRef<number | null>(null)
   const leaderboardScopeRef = useRef<'current' | 'all'>('current')
   const isContinuousMatchRef = useRef(false)
+  const componentActiveRef = useRef(true)
+
+  useEffect(() => {
+    componentActiveRef.current = true
+    return () => {
+      componentActiveRef.current = false
+    }
+  }, [])
 
   const upsertCommentary = useCallback((incoming: CommentaryRecord) => {
     setCommentary((prev) => {
@@ -262,14 +286,22 @@ export function MatchCentrePage() {
     async (targetMatchId: string) => {
       if (!user) {
         setMyPredictions([])
+        setIsPredictionsLoading(false)
         return
       }
+      setIsPredictionsLoading(true)
+      setPredictionsError(null)
       try {
         const response = await fetchMyPredictions(targetMatchId)
-        if (activeMatchIdRef.current !== targetMatchId) return
+        if (!componentActiveRef.current || activeMatchIdRef.current !== targetMatchId) return
         setMyPredictions(response.predictions)
-      } catch {
-        // Non-blocking: UI still works and backend enforces duplicates/locking.
+      } catch (caught) {
+        if (!componentActiveRef.current || activeMatchIdRef.current !== targetMatchId) return
+        setPredictionsError(caught instanceof Error ? caught.message : 'Could not load your predictions.')
+      } finally {
+        if (componentActiveRef.current && activeMatchIdRef.current === targetMatchId) {
+          setIsPredictionsLoading(false)
+        }
       }
     },
     [user],
@@ -308,6 +340,19 @@ export function MatchCentrePage() {
         setError(null)
         setIsNotFound(false)
         setWsInitialSeq(null)
+
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          const cached = loadOfflineMatchSnapshot(requestedMatchId)
+          if (cached) {
+            setMatch(cached.match)
+            setOfflineSnapshotAt(cached.savedAt)
+            setIsLoading(false)
+            return
+          }
+          setError('You are offline and no saved scorecard is available for this match. Reconnect and retry.')
+          setIsLoading(false)
+          return
+        }
       } else if (manual) {
         setIsRefreshing(true)
       }
@@ -341,6 +386,8 @@ export function MatchCentrePage() {
         )
         activeCycleNumberRef.current = matchResponse.match.cycleNumber ?? 1
         setMatch(matchResponse.match)
+        setOfflineSnapshotAt(null)
+        saveOfflineMatchSnapshot(requestedMatchId, matchResponse.match)
         if (
           initial &&
           leaderboardScopeRef.current === 'current' &&
@@ -386,13 +433,21 @@ export function MatchCentrePage() {
           return
         }
 
-        const message =
-          caught instanceof Error
+        const message = typeof navigator !== 'undefined' && !navigator.onLine
+          ? 'You are offline. Reconnect to load live match data.'
+          : caught instanceof Error
             ? caught.message
             : 'Unable to load live match data.'
 
         if (initial) {
-          setError(message)
+          const cached = loadOfflineMatchSnapshot(requestedMatchId)
+          if (cached) {
+            setMatch(cached.match)
+            setOfflineSnapshotAt(cached.savedAt)
+            setError(null)
+          } else {
+            setError(message)
+          }
         } else {
           setRefreshError(message)
         }
@@ -414,6 +469,8 @@ export function MatchCentrePage() {
 
       const { type: _eventType, matchSnapshot, ...ballRecord } = event
       void _eventType
+      const announcement = getLiveBallAnnouncement(event)
+      if (announcement) setLiveAnnouncement(announcement)
 
       setBalls((prev) => {
         const next = mergeBallsBySeq(prev, [ballRecord])
@@ -659,6 +716,7 @@ export function MatchCentrePage() {
 
   return (
     <div className="match-shell">
+      <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">{liveAnnouncement}</p>
       <MatchHeader
         connectionStatus={connectionStatus}
         isAuthenticated={Boolean(user)}
@@ -670,7 +728,7 @@ export function MatchCentrePage() {
         reconnectAttempt={reconnectAttempt}
       />
 
-      <main aria-live="polite" className="match-container">
+      <main className="match-container">
         {isLoading ? (
           <section className="state-card" role="status">
             <h2>Loading live match...</h2>
@@ -702,6 +760,25 @@ export function MatchCentrePage() {
                 <p className="match-venue">{match.venue}</p>
               </div>
             </section>
+
+            {offlineSnapshotAt && (
+              <div className="inline-error-banner" role="status">
+                <span>
+                  Offline cached scorecard (last updated{' '}
+                  {new Date(offlineSnapshotAt).toLocaleString()}). Data may be
+                  outdated until reconnected.
+                </span>
+                <button
+                  className="match-refresh-btn"
+                  onClick={() => {
+                    void handleRefresh()
+                  }}
+                  type="button"
+                >
+                  Reconnect
+                </button>
+              </div>
+            )}
 
             {refreshError && (
               <div className="inline-error-banner" role="alert">
@@ -760,8 +837,11 @@ export function MatchCentrePage() {
                 <OverPredictionCard
                   balls={balls}
                   isAuthenticated={Boolean(user)}
+                  isLoadingPredictions={isPredictionsLoading}
                   match={match}
                   myPredictions={user ? myPredictions : []}
+                  onRetryPredictions={() => void loadMyPredictions(match.matchId)}
+                  predictionsError={predictionsError}
                   onPredictionSubmitted={(prediction) => {
                     setMyPredictions((prev) => [
                       prediction,
@@ -801,6 +881,11 @@ export function MatchCentrePage() {
                     Boolean(match.continuousCycles) ||
                     (match.cycleNumber ?? 1) > 1
                   }
+                />
+
+                <NotificationSettingsCard
+                  isAuthenticated={Boolean(user)}
+                  matchId={match.matchId}
                 />
               </div>
             </div>

@@ -218,7 +218,6 @@
 
 .auth-form input:focus {
   border-color: #93bb39;
-  outline: none;
   box-shadow: 0 0 0 3px rgba(198, 246, 78, 0.2);
 }
 

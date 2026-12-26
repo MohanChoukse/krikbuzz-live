@@ -56,6 +56,7 @@ Create `server/.env` (ignored by Git; never commit actual values):
 - `COMMENTARY_GEMINI_MODEL`, `COMMENTARY_GEMINI_FALLBACK_MODEL`, `ASK_MATCH_GEMINI_MODEL`, `MATCH_SUMMARY_GEMINI_MODEL`, `CHAT_MODERATION_GEMINI_MODEL` (optional; default `gemini-3.5-flash-lite`)
 - `COMMENTARY_GEMINI_QUOTA_GROUP`, `COMMENTARY_GEMINI_FALLBACK_QUOTA_GROUP`, `ASK_MATCH_GEMINI_QUOTA_GROUP`, `MATCH_SUMMARY_GEMINI_QUOTA_GROUP`, `CHAT_MODERATION_GEMINI_QUOTA_GROUP`. Keys in the same Google Cloud project must share a group; use separate groups only for independently verified projects.
 - `COMMENTARY_GEMINI_DAILY_REQUEST_BUDGET` (default `250`; bounds commentary API use and leaves headroom for other shared-project modules)
+- `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` (optional Web Push VAPID credentials; generate via `npx web-push generate-vapid-keys` inside `server/` — never put `VAPID_PRIVATE_KEY` in `client/`). If omitted, the backend still starts normally and reports notifications as unconfigured.
 - `COMMENTARY_PROVIDER_ORDER` (defaults to `gemini,groq,openrouter`), `COMMENTARY_AI_ENABLED`, `GROQ_API_KEY` / `GROQ_MODEL`, and `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` (optional provider failover)
 
 Optional frontend environment variables:
@@ -174,6 +175,29 @@ npm run build
 npm run lint
 node --test test/matchWebSocketClient.test.ts
 ```
+
+## PWA, Push Notifications & Voice Ask Match
+
+### Progressive Web App (PWA)
+- **Install:** Open the site in Chrome/Edge (or Safari on iOS) and click **Install App** when the install banner appears, or use the browser menu (**Install app** / **Share → Add to Home Screen**).
+- **Offline behaviour:** [sw.js](./client/public/sw.js) caches the app shell and static assets (`Cache First`), uses `Network First` with cached fallback for public match data, and keeps authentication, admin, predictions, chat, and notifications `Network Only`. When offline, an offline banner is shown and cached scorecards are explicitly labelled with their last-updated timestamp.
+- **Updates:** When a new service worker is ready, an **Update App** banner appears so you can reload safely without interrupting active match viewing unnecessarily.
+
+### Push Notifications (Web Push + VAPID)
+- Generate VAPID keys locally:
+  ```powershell
+  cd server
+  npx web-push generate-vapid-keys
+  ```
+- Set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` (e.g. `mailto:you@example.com`) in `server/.env`.
+- Browser notification permission is **only** requested when an authenticated user clicks **Enable Match Alerts** in the Match Centre. Events cover wickets, match start, innings completion, and match completion, deduplicated per event in MongoDB.
+- **Troubleshooting:** If permission is blocked, reset site notifications in browser settings. Real background push delivery requires HTTPS (or `localhost`) and valid VAPID keys.
+
+### Voice Ask Match
+- Click **Mic** inside **Ask the Match** to dictate a cricket question via the browser's `SpeechRecognition` / `webkitSpeechRecognition` API.
+- Recognized text populates the input box so you can review or edit it before clicking **Ask** (raw audio is never recorded or sent to AI providers).
+- Use **Speak answer** / **Stop speaking** or the **Speak new answers** opt-in toggle for browser `SpeechSynthesis` playback.
+- **Browser compatibility:** Speech recognition requires Chromium/Chrome/Edge or Safari with microphone permission; Firefox and unsupported browsers fall back cleanly to text input.
 
 ## Production Deployment & Health Checks
 

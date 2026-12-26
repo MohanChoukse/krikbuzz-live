@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useRef, useState, type FormEvent } from 'react'
 import { Link } from 'react-router-dom'
 import { ApiError } from '../../lib/api'
 import { getAIStatusLabel } from '../../lib/aiApi'
@@ -42,13 +42,14 @@ export function FanChat({
   const [isSending, setIsSending] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
   const [errorTone, setErrorTone] = useState<'error' | 'warning'>('error')
+  const submissionLock = useRef(false)
 
   const isFan = isAuthenticated && userRole === 'fan'
   const trimmedLength = draft.trim().length
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!isFan || isSending) {
+    if (!isFan || isSending || submissionLock.current) {
       return
     }
 
@@ -65,6 +66,7 @@ export function FanChat({
     }
 
     setIsSending(true)
+    submissionLock.current = true
     setSubmitError(null)
     try {
       const response = await sendChatMessage(matchId, cleaned)
@@ -91,6 +93,7 @@ export function FanChat({
         )
       }
     } finally {
+      submissionLock.current = false
       setIsSending(false)
     }
   }
@@ -124,7 +127,7 @@ export function FanChat({
           No messages yet. Be the first fan to cheer for your team!
         </p>
       ) : (
-        <ol aria-label="Recent chat messages" className="chat-message-list">
+        <ol aria-label="Recent chat messages" aria-live="polite" aria-relevant="additions" className="chat-message-list" role="log">
           {messages.map((item, idx) => (
             <li
               className="chat-message-row"
@@ -142,7 +145,7 @@ export function FanChat({
         </ol>
       )}
 
-      <form className="chat-form" onSubmit={(e) => void handleSubmit(e)}>
+      <form aria-busy={isSending} className="chat-form" onSubmit={(e) => void handleSubmit(e)}>
         <label className="sr-only" htmlFor="fan-chat-input">
           Send a chat message
         </label>

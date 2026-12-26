@@ -92,7 +92,12 @@ function createOpenAICompatibleCommentaryClient({
 
   function resolveModel() {
     const model = getModel?.();
-    return typeof model === "string" ? model.trim() : "";
+    if (typeof model !== "string") return "";
+    const trimmed = model.trim();
+    if (!trimmed || /^YOUR_CONFIGURED_/i.test(trimmed) || /replace.?with|placeholder/i.test(trimmed)) {
+      return "";
+    }
+    return trimmed;
   }
 
   function isConfigured() {

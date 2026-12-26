@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { ApiError } from '../../lib/api'
 import { submitOverPrediction } from '../../lib/communityApi'
@@ -22,6 +22,9 @@ interface OverPredictionCardProps {
   isAuthenticated: boolean
   userRole?: 'fan' | 'admin'
   onPredictionSubmitted: (prediction: PredictionRecord) => void
+  isLoadingPredictions: boolean
+  predictionsError: string | null
+  onRetryPredictions: () => void
 }
 
 /**
@@ -35,6 +38,9 @@ export function OverPredictionCard({
   isAuthenticated,
   userRole,
   onPredictionSubmitted,
+  isLoadingPredictions,
+  predictionsError,
+  onRetryPredictions,
 }: OverPredictionCardProps) {
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [feedback, setFeedback] = useState<{
@@ -42,6 +48,7 @@ export function OverPredictionCard({
     tone: 'error' | 'success' | 'warning'
     text: string
   } | null>(null)
+  const submissionLock = useRef(false)
 
   const cycleNumber = match.cycleNumber ?? 1
   const innings = match.currentInnings
@@ -83,9 +90,10 @@ export function OverPredictionCard({
   const recentScored = myPredictions.filter((p) => p.scored).slice(0, 3)
 
   async function handleSelectBucket(bucket: PredictionBucket) {
-    if (controlsDisabled) {
+    if (controlsDisabled || submissionLock.current) {
       return
     }
+    submissionLock.current = true
     setIsSubmitting(true)
     setFeedback(null)
     try {
@@ -119,6 +127,7 @@ export function OverPredictionCard({
         })
       }
     } finally {
+      submissionLock.current = false
       setIsSubmitting(false)
     }
   }
@@ -170,6 +179,7 @@ export function OverPredictionCard({
       </p>
 
       <div
+        aria-busy={isLoadingPredictions}
         aria-label={`Choose run bucket for ${activeOverLabel}`}
         className="prediction-buckets"
         role="group"
@@ -191,6 +201,18 @@ export function OverPredictionCard({
           )
         })}
       </div>
+
+      {isAuthenticated && isLoadingPredictions && (
+        <p className="prediction-note" role="status">Loading your predictions…</p>
+      )}
+      {isAuthenticated && predictionsError && (
+        <div className="inline-error-banner" role="alert">
+          <span>Could not load your predictions: {predictionsError}</span>
+          <button className="match-refresh-btn" disabled={isLoadingPredictions} onClick={onRetryPredictions} type="button">
+            Retry
+          </button>
+        </div>
+      )}
 
       {isMatchCompleted ? null : !isAuthenticated ? (
         <p className="prediction-note">

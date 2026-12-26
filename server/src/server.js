@@ -11,6 +11,7 @@ const { recoverLiveMatchSimulators } = require("./services/matchLifecycleService
 const { ensureDemoMatch } = require("./services/matchService");
 const matchSummaryService = require("./services/matchSummaryService");
 const { scoreCompletedOver } = require("./services/predictionService");
+const pushNotificationService = require("./services/pushNotificationService");
 const simulatorService = require("./services/simulatorService");
 const websocketService = require("./services/websocketService");
 const { restorePersistedQuotaCooldowns } = require("./services/geminiQuotaPersistence");
@@ -103,6 +104,13 @@ async function startServer() {
             );
           });
       }
+
+      // Dispatch Web Push notifications asynchronously without blocking simulation or WS.
+      void pushNotificationService.handleBallPersisted({
+        ball,
+        match,
+        cycleStarted,
+      });
 
       // Score predictions once an over completes (6th legal delivery persisted).
       if (ball.legalDelivery && ball.ball === 6) {

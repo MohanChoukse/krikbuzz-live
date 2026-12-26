@@ -1,7 +1,16 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Link } from 'react-router-dom'
 import { askMatchQuestion, getAIStatusLabel } from '../../lib/aiApi'
 import { ApiError } from '../../lib/api'
+import {
+  createVoiceRecognizer,
+  getAvailableSpeechVoices,
+  isSpeechRecognitionSupported,
+  isSpeechSynthesisSupported,
+  speakAnswerText,
+  stopSpeakingAnswer,
+  type VoiceRecognizerController,
+} from '../../lib/voiceAskMatch'
 import type { AIProviderStatus } from '../../types/match'
 
 const MAX_QUESTION_LENGTH = 300
@@ -36,8 +45,88 @@ export function AskMatch({ matchId, isAuthenticated, aiStatus }: AskMatchProps) 
     text: string
   } | null>(null)
 
+  const [sttSupported] = useState(() => isSpeechRecognitionSupported())
+  const [ttsSupported] = useState(() => isSpeechSynthesisSupported())
+  const [isListening, setIsListening] = useState(false)
+  const [voiceError, setVoiceError] = useState<string | null>(null)
+  const [autoSpeak, setAutoSpeak] = useState(false)
+  const [speakingId, setSpeakingId] = useState<string | null>(null)
+  const [voices, setVoices] = useState<SpeechSynthesisVoice[]>(() =>
+    getAvailableSpeechVoices(),
+  )
+  const [selectedVoiceURI, setSelectedVoiceURI] = useState('')
+
+  const recognizerRef = useRef<VoiceRecognizerController | null>(null)
+  const nextQaIdRef = useRef(0)
+  const requestLockRef = useRef(false)
+  const componentActiveRef = useRef(true)
+
+  useEffect(() => {
+    componentActiveRef.current = true
+    const controller = createVoiceRecognizer({
+      onListeningChange: setIsListening,
+      onTranscript: (transcript) => {
+        setVoiceError(null)
+        setQuestion(transcript.slice(0, MAX_QUESTION_LENGTH))
+      },
+      onError: (message) => {
+        setVoiceError(message)
+      },
+    })
+    recognizerRef.current = controller
+
+    return () => {
+      componentActiveRef.current = false
+      requestLockRef.current = false
+      controller.dispose()
+      recognizerRef.current = null
+      stopSpeakingAnswer()
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!ttsSupported || typeof window === 'undefined' || !window.speechSynthesis) {
+      return
+    }
+    const synth = window.speechSynthesis
+    const syncVoices = () => {
+      const next = getAvailableSpeechVoices()
+      setVoices(next)
+    }
+    syncVoices()
+    synth.addEventListener?.('voiceschanged', syncVoices)
+    return () => {
+      synth.removeEventListener?.('voiceschanged', syncVoices)
+    }
+  }, [ttsSupported])
+
+  function handleSpeak(id: string, text: string) {
+    if (!ttsSupported) return
+    speakAnswerText(text, {
+      voiceURI: selectedVoiceURI || undefined,
+      onStart: () => setSpeakingId(id),
+      onEnd: () => setSpeakingId((curr) => (curr === id ? null : curr)),
+      onError: () => setSpeakingId((curr) => (curr === id ? null : curr)),
+    })
+  }
+
+  function handleStopSpeaking() {
+    stopSpeakingAnswer()
+    setSpeakingId(null)
+  }
+
+  function handleToggleVoiceInput() {
+    if (!isAuthenticated || isAsking) return
+    setVoiceError(null)
+    if (isListening) {
+      recognizerRef.current?.stop()
+      return
+    }
+    recognizerRef.current?.start()
+  }
+
   async function submitQuestion(rawQuestion: string) {
-    if (!isAuthenticated || isAsking) {
+    if (!isAuthenticated || isAsking || requestLockRef.current) {
       return
     }
     const cleaned = rawQuestion.trim()
@@ -53,22 +142,34 @@ export function AskMatch({ matchId, isAuthenticated, aiStatus }: AskMatchProps) 
       return
     }
 
+    if (isListening) {
+      recognizerRef.current?.stop()
+    }
+
+    requestLockRef.current = true
     setIsAsking(true)
     setError(null)
     setQuestion(cleaned)
     try {
       const response = await askMatchQuestion(matchId, cleaned)
+      if (!componentActiveRef.current) return
+      nextQaIdRef.current += 1
+      const nextId = `qa-${nextQaIdRef.current}`
       setHistory((prev) => [
         ...prev,
         {
-          id: `${Date.now()}-${prev.length}`,
+          id: nextId,
           question: cleaned,
           answer: response.answer,
         },
       ])
       setQuestion('')
       setLastFailedQuestion(null)
+      if (autoSpeak && ttsSupported) {
+        handleSpeak(nextId, response.answer)
+      }
     } catch (caught) {
+      if (!componentActiveRef.current) return
       setLastFailedQuestion(cleaned)
       const isTemporary =
         caught instanceof ApiError &&
@@ -81,7 +182,8 @@ export function AskMatch({ matchId, isAuthenticated, aiStatus }: AskMatchProps) 
             : 'The match assistant is temporarily unavailable. Please try again shortly.',
       })
     } finally {
-      setIsAsking(false)
+      requestLockRef.current = false
+      if (componentActiveRef.current) setIsAsking(false)
     }
   }
 
@@ -109,7 +211,8 @@ export function AskMatch({ matchId, isAuthenticated, aiStatus }: AskMatchProps) 
       {history.length === 0 ? (
         <div className="ask-empty">
           <p className="ask-empty-title">
-            Ask a question using verified match data from MongoDB.
+            Ask a question by text or voice using verified match data from
+            MongoDB.
           </p>
           <div className="ask-suggestions">
             {EXAMPLE_QUESTIONS.map((sample) => (
@@ -128,20 +231,58 @@ export function AskMatch({ matchId, isAuthenticated, aiStatus }: AskMatchProps) 
           </div>
         </div>
       ) : (
-        <ol aria-label="Question and answer history" className="ask-history-list">
-          {history.map((item) => (
-            <li className="ask-history-item" key={item.id}>
-              <p className="ask-question-bubble">
-                <span className="ask-role-label">You</span>
-                {item.question}
-              </p>
-              <p className="ask-answer-bubble">
-                <span className="ask-role-label">Assistant</span>
-                {item.answer}
-              </p>
-            </li>
-          ))}
+        <ol aria-label="Question and answer history" aria-live="polite" aria-relevant="additions" className="ask-history-list" role="log">
+          {history.map((item) => {
+            const isSpeakingThis = speakingId === item.id
+            return (
+              <li className="ask-history-item" key={item.id}>
+                <p className="ask-question-bubble">
+                  <span className="ask-role-label">You</span>
+                  {item.question}
+                </p>
+                <div className="ask-answer-bubble">
+                  <span className="ask-role-label">Assistant</span>
+                  <p style={{ margin: 0 }}>{item.answer}</p>
+                  {ttsSupported && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        gap: 8,
+                        marginTop: 8,
+                      }}
+                    >
+                      {isSpeakingThis ? (
+                        <button
+                          aria-label="Stop reading answer aloud"
+                          className="match-refresh-btn"
+                          onClick={handleStopSpeaking}
+                          type="button"
+                        >
+                          Stop speaking
+                        </button>
+                      ) : (
+                        <button
+                          aria-label="Read answer aloud"
+                          className="match-refresh-btn"
+                          onClick={() => handleSpeak(item.id, item.answer)}
+                          type="button"
+                        >
+                          Speak answer
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </li>
+            )
+          })}
         </ol>
+      )}
+
+      {isListening && (
+        <p className="ask-loading-note" role="status">
+          Listening... speak your match question, then review or press Ask.
+        </p>
       )}
 
       {isAsking && (
@@ -154,7 +295,7 @@ export function AskMatch({ matchId, isAuthenticated, aiStatus }: AskMatchProps) 
         <label className="sr-only" htmlFor="ask-match-input">
           Ask a question about this match
         </label>
-        <div className="chat-input-row">
+        <div className="chat-input-row ask-input-row">
           <input
             aria-describedby="ask-match-hint"
             className="chat-input"
@@ -164,12 +305,29 @@ export function AskMatch({ matchId, isAuthenticated, aiStatus }: AskMatchProps) 
             onChange={(event) => setQuestion(event.target.value)}
             placeholder={
               isAuthenticated
-                ? 'Ask about score, run rate, extras, or last ball...'
+                ? 'Ask by typing or using the microphone...'
                 : 'Sign in to ask questions about this match'
             }
             type="text"
             value={question}
           />
+          <button
+            aria-label={isListening ? 'Stop voice input' : 'Start voice input'}
+            aria-pressed={isListening}
+            className="match-refresh-btn"
+            disabled={!isAuthenticated || isAsking || !sttSupported}
+            onClick={handleToggleVoiceInput}
+            title={
+              sttSupported
+                ? isListening
+                  ? 'Stop listening'
+                  : 'Ask using microphone'
+                : 'Voice input is not supported in this browser'
+            }
+            type="button"
+          >
+            {isListening ? 'Stop Mic' : 'Mic'}
+          </button>
           <button
             className="chat-send-btn"
             disabled={!isAuthenticated || isAsking || question.trim().length === 0}
@@ -179,7 +337,17 @@ export function AskMatch({ matchId, isAuthenticated, aiStatus }: AskMatchProps) 
           </button>
         </div>
 
-        <div className="chat-form-footer" id="ask-match-hint">
+        <div
+          className="chat-form-footer"
+          id="ask-match-hint"
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+          }}
+        >
           {isAuthenticated ? (
             <span>
               Answers only from verified match data &middot; {question.length}/
@@ -193,7 +361,57 @@ export function AskMatch({ matchId, isAuthenticated, aiStatus }: AskMatchProps) 
               to use Ask the Match.
             </span>
           )}
+
+          {ttsSupported ? (
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+              <label htmlFor="ask-match-auto-speak" style={{ display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
+                <input
+                  checked={autoSpeak}
+                  id="ask-match-auto-speak"
+                  name="autoSpeak"
+                  onChange={(event) => {
+                    const checked = event.target.checked
+                    setAutoSpeak(checked)
+                    if (!checked) handleStopSpeaking()
+                  }}
+                  type="checkbox"
+                />
+                <span>Speak new answers</span>
+              </label>
+              {voices.length > 0 && (
+                <select
+                  aria-label="Select speech voice"
+                  id="ask-match-voice"
+                  name="speechVoice"
+                  onChange={(event) => setSelectedVoiceURI(event.target.value)}
+                  style={{ maxWidth: 160, fontSize: 12 }}
+                  value={selectedVoiceURI}
+                >
+                  <option value="">Default voice</option>
+                  {voices.slice(0, 15).map((voice) => (
+                    <option key={voice.voiceURI} value={voice.voiceURI}>
+                      {voice.name} ({voice.lang})
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          ) : (
+            <span>Speech playback unavailable in this browser</span>
+          )}
         </div>
+
+        {!sttSupported && isAuthenticated && (
+          <p className="ask-empty-title" role="note" style={{ marginTop: 6, marginBottom: 0 }}>
+            Voice input is unavailable in this browser; type your question above.
+          </p>
+        )}
+
+        {voiceError && (
+          <p className="community-feedback community-feedback-warning" role="alert">
+            {voiceError}
+          </p>
+        )}
 
         {error && (
           <div

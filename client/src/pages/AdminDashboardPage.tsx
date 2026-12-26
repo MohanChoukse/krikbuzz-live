@@ -174,6 +174,7 @@ export function AdminDashboardPage() {
             <Metric label="Processing jobs" value={metrics.processingJobs} />
             <Metric label="Failed jobs" value={metrics.failedJobs} />
           </div>
+          {loading && <p className="admin-progress-copy" role="status">Loading admin metrics and match overview…</p>}
           <div className="admin-source-grid">
             <Metric label="Primary AI commentary" value={metrics.primaryAICount} detail="AI generated" />
             <Metric label="Fallback provider AI" value={metrics.fallbackProviderAICount} detail="AI generated" />

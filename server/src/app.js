@@ -12,6 +12,7 @@ const {
 } = require("./middleware/auth");
 const authRoutes = require("./routes/authRoutes");
 const matchRoutes = require("./routes/matchRoutes");
+const notificationRoutes = require("./routes/notificationRoutes");
 const { getAIHealthStatus, MODULE_DEFINITIONS } = require("./services/aiProvider");
 
 const app = express();
@@ -68,6 +69,7 @@ app.get("/api/ai/status", async (req, res) => {
 
 app.use("/api/auth", authRoutes);
 app.use("/api/matches", matchRoutes);
+app.use("/api/notifications", notificationRoutes);
 app.get(
   "/api/admin/ai/metrics",
   authenticateToken,
