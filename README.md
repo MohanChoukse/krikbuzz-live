@@ -46,6 +46,9 @@ Create `server/.env` (ignored by Git; never commit actual values):
 - `CLIENT_URL` (defaults to `http://localhost:5173`)
 - `MONGODB_URI`
 - `JWT_SECRET` (private secret, at least 32 characters)
+- `ADMIN_EMAIL` (private server-side email for initial admin provisioning)
+- `ADMIN_PASSWORD` (private server-side password; 8–72 UTF-8 bytes)
+- `ADMIN_NAME` (optional display name; defaults to `Krikbuzz Admin`)
 - `COMMENTARY_GEMINI_API_KEY` and `COMMENTARY_GEMINI_FALLBACK_API_KEY`
 - `ASK_MATCH_GEMINI_API_KEY`
 - `MATCH_SUMMARY_GEMINI_API_KEY`
@@ -53,6 +56,7 @@ Create `server/.env` (ignored by Git; never commit actual values):
 - `COMMENTARY_GEMINI_MODEL`, `COMMENTARY_GEMINI_FALLBACK_MODEL`, `ASK_MATCH_GEMINI_MODEL`, `MATCH_SUMMARY_GEMINI_MODEL`, `CHAT_MODERATION_GEMINI_MODEL` (optional; default `gemini-3.5-flash-lite`)
 - `COMMENTARY_GEMINI_QUOTA_GROUP`, `COMMENTARY_GEMINI_FALLBACK_QUOTA_GROUP`, `ASK_MATCH_GEMINI_QUOTA_GROUP`, `MATCH_SUMMARY_GEMINI_QUOTA_GROUP`, `CHAT_MODERATION_GEMINI_QUOTA_GROUP`. Keys in the same Google Cloud project must share a group; use separate groups only for independently verified projects.
 - `COMMENTARY_GEMINI_DAILY_REQUEST_BUDGET` (default `250`; bounds commentary API use and leaves headroom for other shared-project modules)
+- `COMMENTARY_PROVIDER_ORDER` (defaults to `gemini,groq,openrouter`), `COMMENTARY_AI_ENABLED`, `GROQ_API_KEY` / `GROQ_MODEL`, and `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` (optional provider failover)
 
 Optional frontend environment variables:
 
@@ -77,7 +81,29 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:5173`. Public signup always creates a `fan` account. To promote a user to `admin` for match creation and simulator controls, update that user's `role` field to `"admin"` directly in MongoDB.
+Open `http://localhost:5173`. Public signup always creates a `fan` account and ignores any requested role.
+
+To provision the initial admin safely, set `ADMIN_EMAIL`, `ADMIN_PASSWORD`, and optionally `ADMIN_NAME` in the private `server/.env` file. Keep the password out of shell history, source control, frontend variables, and screenshots. Then run this from `server/`:
+
+```powershell
+npm run seed:admin
+```
+
+The backend startup also runs this bootstrap check. It creates an admin only when no admin exists and the configured email is unused. It never promotes an existing fan, changes an existing role, or creates a second admin. Repeated runs safely report that an admin already exists. Remove bootstrap variables after provisioning. There is no public admin-signup path; signup always creates a fan even if a client submits `role: "admin"`.
+
+Sign in at `/login` using the provisioned account, then open **Admin dashboard** or navigate to `/admin`. The dashboard shows the admin identity and role, match count, AI and rule-based commentary totals, queue and missing-commentary counts, provider cooldowns, and backfill progress. It supports bounded backfill start, pause, and resume actions plus simulator status, start, stop, and one-ball step controls. Opening the dashboard does not start a backfill or simulator action.
+
+Fans use `/dashboard` and can view matches, scores, commentary, chat, predictions, and Ask Match according to the existing app behavior. Fans do not see the admin link, and `/admin` shows access denied. Admin APIs enforce roles on the server.
+
+Admin-only API endpoints:
+
+- `GET /api/admin/ai/metrics`
+- `POST /api/admin/ai/commentary/backfill` (`start`, `pause`, `resume`, or `retry-failed`)
+- `POST /api/matches` (create a match)
+- `POST /api/matches/:id/simulate` (`start`, `stop`, `step`, or `status`)
+- `POST /api/matches/:id/summaries/generate`
+
+If provisioning reports that the email already exists, check whether that account is a fan or an admin. The seed intentionally does not promote or replace either account. If there is already an admin, use that account. If the script reports missing variables, verify that `server/.env` has `ADMIN_EMAIL` and `ADMIN_PASSWORD`. Never put credentials in `VITE_*` variables.
 
 ## Creating a Fresh Live T20 Match
 
@@ -118,7 +144,19 @@ On backend restart, `matchLifecycleService.recoverLiveMatchSimulators()` automat
 - `GET /api/matches/:id/predictions/me` *(authenticated)*
 - `GET /api/matches/:id/leaderboard?limit=50`
 - `GET /api/matches/:id/commentary?sinceSeq=0&limit=50&order=desc`
+- `GET /api/admin/ai/metrics` *(admin; durable queue, AI-source, cooldown, and backfill metrics)*
+- `POST /api/admin/ai/commentary/backfill` *(admin; `start`, `pause`, `resume`, or `retry-failed`)*
 - `POST /api/matches/:id/ask` *(authenticated, grounded in MongoDB stats)*
+
+Commentary jobs are stored in MongoDB in the `commentaries` collection. Unique match/cycle/innings/sequence keys make enqueue idempotent, and workers atomically claim pending jobs with expiring processing leases. Startup recovers expired leases and resumes eligible jobs; provider cooldowns and retry times are persisted. Primary Gemini, fallback-provider AI, and rule-based text use distinct `source` values. Historical scans do not start automatically.
+
+An admin can start a bounded historical scan with:
+
+```json
+{ "action": "start", "matchId": "demo", "maxBalls": 25, "batchSize": 10 }
+```
+
+Send the JSON body to `/api/admin/ai/commentary/backfill` with the authenticated admin session and the configured same-origin `Origin` header. Each scan/resume is capped at 1,000 balls and the batch cap is 50. Use `pause` to stop scanning, `resume` with a new `maxBalls` budget to continue from its saved cursor, and `retry-failed` to requeue failed or retry-exhausted jobs after fixing provider availability. Backfill jobs are lower priority than live commentary.
 
 **WebSocket (`ws`)**
 - `ws://localhost:5000/ws?matchId=<id>&since=<lastSeq>` (`wss://` automatically on HTTPS)
@@ -137,9 +175,22 @@ npm run lint
 node --test test/matchWebSocketClient.test.ts
 ```
 
+## Production Deployment & Health Checks
+
+Reference templates are provided in [server/.env.example](./server/.env.example), [client/.env.example](./client/.env.example), and [client/vercel.json](./client/vercel.json).
+
+1. **Backend (`server/`):**
+   - Set `NODE_ENV=production`, `PORT`, `CLIENT_URL` (exact frontend origin), `MONGODB_URI`, `JWT_SECRET` (32+ chars), and your server-side AI keys.
+   - Start command: `npm start` (`node src/server.js`).
+   - Verify health: `GET https://<backend-host>/api/health` -> `200 {"status":"ok"}`.
+   - WebSocket endpoint: `wss://<backend-host>/ws?matchId=demo&since=0` (`ws` attaches to the same HTTP/HTTPS server).
+2. **Frontend (`client/`):**
+   - Set `VITE_API_URL=https://<backend-host>/api` (and optionally `VITE_WS_URL=wss://<backend-host>/ws`; `buildWebSocketUrl` automatically upgrades `ws://` to `wss://` on HTTPS).
+   - Build command: `npm run build` (outputs `client/dist/`).
+
 ## Known Limitations
 
-- Single-node in-memory chat rate limiter and commentary queue (multi-instance deployments should use Redis for shared state).
+- Single-node in-memory chat rate limiter (multi-instance deployments should use shared storage for chat limits); commentary jobs and provider cooldowns are MongoDB-backed and safe for multiple workers.
 - Legacy completed matches are intentionally preserved; run fresh live tests on a newly created match ID.
 - Frontend tests currently cover the WebSocket controller logic; DOM component testing libraries (e.g., React Testing Library) are not installed.
 - Not yet deployed publicly; configure `CLIENT_URL`, `VITE_API_URL`, TLS (`wss://`), and secrets in your hosting platform before production deployment.

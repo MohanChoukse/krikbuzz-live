@@ -589,3 +589,34 @@
     font-size: 31px;
   }
 }
+
+.admin-nav { display: flex; align-items: center; gap: 18px; }
+.admin-nav a { color: #a9b5c8; text-decoration: none; }
+.admin-section { margin-top: 28px; padding: 24px; border: 1px solid rgba(151, 170, 200, .16); border-radius: 18px; background: rgba(16, 28, 46, .72); }
+.admin-section h2 { margin: 4px 0 18px; }
+.admin-section-heading { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+.admin-metric-grid, .admin-source-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+.admin-source-grid { margin-top: 12px; }
+.admin-metric { display: grid; gap: 7px; padding: 14px; border-radius: 12px; background: rgba(255, 255, 255, .045); }
+.admin-metric span, .admin-metric small, .admin-progress-copy { color: #a9b5c8; }
+.admin-metric strong { font-size: 1.45rem; }
+.admin-metric small { font-size: .78rem; }
+.admin-system-status { margin: 18px 0 0; color: #b8c4d6; }
+.admin-match-list { display: grid; gap: 8px; margin-top: 18px; }
+.admin-match-row { display: flex; justify-content: space-between; gap: 16px; padding: 12px 14px; border-radius: 10px; background: rgba(255, 255, 255, .035); color: #eef3fb; text-decoration: none; }
+.admin-match-row span:first-child { display: grid; gap: 4px; }
+.admin-match-row small { color: #a9b5c8; }
+.admin-match-row:hover { background: rgba(255, 255, 255, .07); }
+.admin-controls { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; }
+.admin-controls label { display: grid; gap: 6px; min-width: 180px; color: #b8c4d6; }
+.admin-controls input, .admin-controls select { min-height: 42px; padding: 0 10px; border-radius: 8px; border: 1px solid rgba(151, 170, 200, .28); background: #101c2e; color: #f4f7fb; }
+.admin-progress { display: block; width: 100%; height: 12px; margin-top: 10px; accent-color: #42d392; }
+.access-denied { max-width: 700px; margin: 12vh auto; padding: 32px; }
+@media (max-width: 640px) {
+  .admin-section { padding: 18px; }
+  .admin-section-heading { align-items: start; }
+  .admin-controls label { width: 100%; }
+  .admin-controls button { flex: 1; }
+  .admin-nav { gap: 8px; }
+  .admin-match-row { flex-direction: column; }
+}

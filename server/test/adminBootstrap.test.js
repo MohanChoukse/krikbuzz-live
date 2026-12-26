@@ -7,6 +7,7 @@ const bcrypt = require("bcryptjs");
 const mongoose = require("mongoose");
 const app = require("../src/app");
 const connectDB = require("../src/config/db");
+const CommentaryBackfillState = require("../src/models/CommentaryBackfillState");
 const User = require("../src/models/User");
 const { bootstrapAdminFromEnv } = require("../src/services/adminBootstrapService");
 
@@ -45,6 +46,7 @@ test("Admin bootstrap (isolated mock), public signup role guard, Bearer auth, an
   await User.init();
 
   const createdEmails = [];
+  const createdBackfillMatchIds = [];
   const logs = [];
   const captureLogger = {
     log: (...args) => logs.push(args.join(" ")),
@@ -61,13 +63,20 @@ test("Admin bootstrap (isolated mock), public signup role guard, Bearer auth, an
     if (createdEmails.length > 0) {
       await User.deleteMany({ email: { $in: createdEmails } });
     }
+    if (createdBackfillMatchIds.length > 0) {
+      await CommentaryBackfillState.deleteMany({
+        matchId: { $in: createdBackfillMatchIds },
+      });
+    }
     await mongoose.disconnect();
   });
 
   const adminEmail = `adm-boot-${crypto.randomUUID().slice(0, 8)}@example.com`;
   const adminPassword = `AdminPass-${crypto.randomUUID().slice(0, 8)}!`;
   const fanEmail = `fan-keep-${crypto.randomUUID().slice(0, 8)}@example.com`;
+  const backfillMatchId = `admin-backfill-${crypto.randomUUID().slice(0, 8)}`;
   createdEmails.push(adminEmail, fanEmail);
+  createdBackfillMatchIds.push(backfillMatchId);
 
   // 1. Isolated bootstrap unit checks (completely independent of live MongoDB Atlas admin state)
   const mockModel = createInMemoryUserModel([
@@ -164,6 +173,49 @@ test("Admin bootstrap (isolated mock), public signup role guard, Bearer auth, an
     ).status,
     403,
   );
+  assert.equal(
+    (
+      await fetch(`${baseUrl}/api/admin/ai/commentary/backfill`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${fanBody.token}`,
+        },
+        body: JSON.stringify({ action: "pause", matchId: backfillMatchId }),
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (
+      await fetch(`${baseUrl}/api/matches/${backfillMatchId}/simulate`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${fanBody.token}`,
+        },
+        body: JSON.stringify({ action: "status" }),
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (
+      await fetch(`${baseUrl}/api/admin/ai/commentary/backfill`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${fanBody.token}`,
+        },
+        body: JSON.stringify({
+          action: "start",
+          matchId: backfillMatchId,
+          maxBalls: 1,
+        }),
+      })
+    ).status,
+    403,
+  );
 
   // Admin can log in via /api/auth/login and access /api/admin/ai/metrics via cookie & Bearer token
   const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
@@ -189,4 +241,34 @@ test("Admin bootstrap (isolated mock), public signup role guard, Bearer auth, an
   assert.equal(metricsBody.success, true);
   assert.equal(Array.isArray(metricsBody.modules), true);
   assert.equal(metricsBody.modules.length, 4);
+  assert.equal(typeof metricsBody.commentary.totalBalls, "number");
+  assert.equal(typeof metricsBody.commentary.missingCommentaryCount, "number");
+  assert.equal(Array.isArray(metricsBody.commentary.activeProviderCooldowns), true);
+
+  const startBackfill = await fetch(`${baseUrl}/api/admin/ai/commentary/backfill`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${loginBody.token}`,
+    },
+    body: JSON.stringify({
+      action: "start",
+      matchId: backfillMatchId,
+      maxBalls: 1,
+      batchSize: 1,
+    }),
+  });
+  assert.equal(startBackfill.status, 200);
+  assert.equal((await startBackfill.json()).result.status, "running");
+
+  const pauseBackfill = await fetch(`${baseUrl}/api/admin/ai/commentary/backfill`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${loginBody.token}`,
+    },
+    body: JSON.stringify({ action: "pause", matchId: backfillMatchId }),
+  });
+  assert.equal(pauseBackfill.status, 200);
+  assert.equal((await pauseBackfill.json()).result.status, "paused");
 });

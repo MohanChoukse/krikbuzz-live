@@ -314,7 +314,12 @@ test("chat, moderation, rate limit, predictions, scoring, and leaderboard APIs",
 
   // Controllable mock moderation decision for API tests (no live AI calls).
   let nextModerationDecision = { allowed: true, statusCode: 200, category: "safe", reason: null };
-  const testLimiter = new ChatRateLimiter({ maxMessages: 5, windowMs: 10000 });
+  let fakeNow = 100000;
+  const testLimiter = new ChatRateLimiter({
+    maxMessages: 5,
+    windowMs: 10000,
+    now: () => fakeNow,
+  });
   const rateLimitMiddleware = createChatRateLimitMiddleware({ limiter: testLimiter });
   const publishedEvents = [];
 
@@ -472,6 +477,16 @@ test("chat, moderation, rate limit, predictions, scoring, and leaderboard APIs",
       cookie: fan1Cookie,
     });
     assert.equal(sixthRes.status, 429);
+    assert.equal(await ChatMessage.countDocuments({ matchId }), 5);
+
+    fakeNow += 10001;
+    const afterWindowRes = await req(`/api/matches/${matchId}/chat`, {
+      method: "POST",
+      body: { message: "Window expired" },
+      cookie: fan1Cookie,
+    });
+    assert.equal(afterWindowRes.status, 201);
+    assert.equal(await ChatMessage.countDocuments({ matchId }), 6);
 
     // Different user (fan2) is NOT rate-limited
     const fan2Res = await req(`/api/matches/${matchId}/chat`, {
@@ -485,10 +500,11 @@ test("chat, moderation, rate limit, predictions, scoring, and leaderboard APIs",
     const histRes = await req(`/api/matches/${matchId}/chat?limit=20`);
     const histBody = await histRes.json();
     assert.equal(histRes.status, 200);
-    assert.equal(histBody.count, 6);
+    assert.equal(histBody.count, 7);
     assert.equal(histBody.messages[0].message, "Go India 1!");
-    assert.equal(histBody.messages[5].message, "Great game!");
-    assert.equal(publishedEvents.filter((e) => e.payload.type === "chat_message").length, 6);
+    assert.equal(histBody.messages[5].message, "Window expired");
+    assert.equal(histBody.messages[6].message, "Great game!");
+    assert.equal(publishedEvents.filter((e) => e.payload.type === "chat_message").length, 7);
   });
 
   await t.test("predictions locking, concurrency, over scoring, and leaderboard", async () => {
@@ -541,6 +557,44 @@ test("chat, moderation, rate limit, predictions, scoring, and leaderboard APIs",
     );
     assert.equal(concurrentRes.filter((r) => r.status === 201).length, 1);
     assert.equal(concurrentRes.filter((r) => r.status === 409).length, 3);
+    const concurrentBodies = await Promise.all(concurrentRes.map((response) => response.json()));
+    assert.equal(
+      concurrentBodies.filter((body) => body.code === "DUPLICATE_PREDICTION").length,
+      3,
+    );
+    assert.equal(
+      await Prediction.countDocuments({
+        matchId,
+        cycleNumber: 1,
+        userId: fan1._id,
+        innings: 1,
+        over: 0,
+      }),
+      1,
+    );
+
+    const predictionIndexes = await Prediction.collection.indexes();
+    assert.ok(
+      predictionIndexes.some(
+        (index) =>
+          index.unique === true &&
+          index.key.matchId === 1 &&
+          index.key.cycleNumber === 1 &&
+          index.key.userId === 1 &&
+          index.key.innings === 1 &&
+          index.key.over === 1,
+      ),
+      "MongoDB must enforce uniqueness across match, cycle, user, innings, and over",
+    );
+
+    // Re-submit an existing valid prediction while its over is still open.
+    const duplicateRes = await req(`/api/matches/${matchId}/predictions`, {
+      method: "POST",
+      body: { innings: 1, over: 0, bucket: "6-10" },
+      cookie: fan1Cookie,
+    });
+    assert.equal(duplicateRes.status, 409);
+    assert.equal((await duplicateRes.json()).code, "DUPLICATE_PREDICTION");
 
     // Fan2 picks adjacent "0-5", Fan3 picks outer "11+"
     assert.equal(
@@ -600,6 +654,7 @@ test("chat, moderation, rate limit, predictions, scoring, and leaderboard APIs",
       cookie: fan2Cookie,
     });
     assert.equal(lockedRes.status, 409);
+    assert.equal((await lockedRes.json()).code, "OVER_LOCKED");
 
     // Incomplete over (only 1 wide) must NOT be scored
     const incScore = await scoreCompletedOver(matchId, 1, 0);
@@ -653,6 +708,25 @@ test("chat, moderation, rate limit, predictions, scoring, and leaderboard APIs",
     assert.equal(over1Scored.totalRuns, 3);
     assert.equal(over1Scored.actualBucket, "0-5");
     assert.equal(over1Scored.scoredCount, 1);
+
+    // A later match cycle is an independent prediction scope for the same fan/over.
+    await Match.updateOne({ matchId }, { $set: { cycleNumber: 2 } });
+    const cycleTwoRes = await req(`/api/matches/${matchId}/predictions`, {
+      method: "POST",
+      body: { cycleNumber: 2, innings: 1, over: 0, bucket: "0-5" },
+      cookie: fan1Cookie,
+    });
+    assert.equal(cycleTwoRes.status, 201);
+    assert.equal((await cycleTwoRes.json()).prediction.cycleNumber, 2);
+    assert.equal(
+      await Prediction.countDocuments({
+        matchId,
+        userId: fan1._id,
+        innings: 1,
+        over: 0,
+      }),
+      2,
+    );
 
     // Prediction on other match must not bleed into matchId leaderboard
     await Prediction.create({

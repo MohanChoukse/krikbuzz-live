@@ -133,6 +133,9 @@ export function DashboardPage() {
         >
           {isLoggingOut ? 'Signing out...' : 'Sign out'}
         </button>
+        {user?.role === 'admin' && (
+          <Link className="dashboard-cta-link" to="/admin">Admin dashboard</Link>
+        )}
       </header>
 
       <section className="dashboard-content">

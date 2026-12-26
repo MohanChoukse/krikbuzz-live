@@ -347,10 +347,12 @@ test("Task 10 feature integration: priority commentary + rule-based fallback, As
     enableRuleBasedFallback: true,
     maxAttempts: 1,
     minIntervalMs: 0,
+    matchIdScope: matchId,
     logger: { error: () => {} },
   });
+  await commSvc.start({ recover: false });
   const b3 = await Ball.findOne({ matchId, seq: 3 }).lean();
-  commSvc.enqueueBall({
+  await commSvc.enqueueBall({
     ball: { ...b3, id: b3._id.toString() },
     match: { battingTeam: "India", score: 10, wickets: 1, currentOver: "0.3" },
   });
@@ -358,7 +360,7 @@ test("Task 10 feature integration: priority commentary + rule-based fallback, As
   await commSvc.shutdown();
 
   const commDoc = await Commentary.findOne({ matchId, seq: 3 }).lean();
-  assert.equal(commDoc.status, "failed");
+  assert.equal(commDoc.status, "pending");
   assert.equal(commDoc.text, ""); // Never fakes AI text!
   assert.equal(commDoc.isFallback, true);
   assert.match(commDoc.fallbackText, /^\[Rule-based\]/);

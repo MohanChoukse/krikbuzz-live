@@ -72,12 +72,12 @@ class MatchSimulatorService {
     this.onBallPersisted = typeof handler === "function" ? handler : null;
   }
 
-  notifyBallPersisted(result, entry) {
+  async notifyBallPersisted(result, entry) {
     if (!this.onBallPersisted) {
       return;
     }
     try {
-      this.onBallPersisted(result);
+      await this.onBallPersisted(result);
     } catch (error) {
       const logger = entry?.logger || console;
       logger.error(
@@ -147,7 +147,7 @@ class MatchSimulatorService {
         }
       }
       // Only broadcast after Ball.create and Match update have both succeeded.
-      this.notifyBallPersisted(result, entry);
+      await this.notifyBallPersisted(result, entry);
       return result;
     })();
 

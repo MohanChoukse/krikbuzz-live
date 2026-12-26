@@ -77,6 +77,11 @@ export function FanChat({
       } else if (caught instanceof ApiError && caught.status === 422) {
         setErrorTone('warning')
         setSubmitError(`Blocked by moderation: ${caught.message}`)
+      } else if (caught instanceof ApiError && caught.status === 503) {
+        setErrorTone('warning')
+        setSubmitError(
+          'Chat moderation is temporarily unavailable. Please wait and try again.',
+        )
       } else {
         setErrorTone('error')
         setSubmitError(

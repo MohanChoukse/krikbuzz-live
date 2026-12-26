@@ -1,8 +1,15 @@
 const cors = require("cors");
 const express = require("express");
 const helmet = require("helmet");
-const { getAdminAIMetrics } = require("./controllers/aiController");
-const { authenticateToken, requireRole } = require("./middleware/auth");
+const {
+  controlCommentaryBackfill,
+  getAdminAIMetrics,
+} = require("./controllers/aiController");
+const {
+  authenticateToken,
+  requireRole,
+  requireSameOrigin,
+} = require("./middleware/auth");
 const authRoutes = require("./routes/authRoutes");
 const matchRoutes = require("./routes/matchRoutes");
 const { getAIHealthStatus, MODULE_DEFINITIONS } = require("./services/aiProvider");
@@ -66,6 +73,13 @@ app.get(
   authenticateToken,
   requireRole("admin"),
   getAdminAIMetrics,
+);
+app.post(
+  "/api/admin/ai/commentary/backfill",
+  requireSameOrigin,
+  authenticateToken,
+  requireRole("admin"),
+  controlCommentaryBackfill,
 );
 
 app.use((error, req, res, next) => {

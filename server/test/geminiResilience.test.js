@@ -251,13 +251,15 @@ test("live simulator and WS deliver balls during Gemini 429 outage; commentary r
     minIntervalMs: 0,
     jitterMs: 0,
     retryDelaysMs: [20, 40],
+    matchIdScope: matchId,
     logger: { error: () => {} },
   });
+  await commentarySvc.start({ recover: false });
 
   const sim = new MatchSimulatorService();
   sim.setOnBallPersisted(({ ball, match }) => {
     wsService.publishBall(ball, match);
-    commentarySvc.enqueueBall({ ball, match });
+    return commentarySvc.enqueueBall({ ball, match });
   });
 
   const wsMsgs = [];
@@ -288,10 +290,10 @@ test("live simulator and WS deliver balls during Gemini 429 outage; commentary r
     wsMsgs.filter((m) => m.type === "ball").map((m) => m.seq),
     [1, 2],
   );
-  // Ball 1 exhausted retries cleanly with status: failed (no fake commentary!)
+  // Ball 1 exhausted its bounded retry budget and remains pending for operator recovery.
   assert.equal(callsBall1, 2);
   const c1 = await Commentary.findOne({ matchId, seq: 1 }).lean();
-  assert.equal(c1.status, "failed");
+  assert.equal(c1.status, "pending");
   assert.equal(c1.errorCode, "rate_limited");
   assert.equal(c1.text, "");
 

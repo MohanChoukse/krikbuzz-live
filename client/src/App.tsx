@@ -1,7 +1,8 @@
 import { Navigate, Route, Routes, useParams } from 'react-router-dom'
 import './App.css'
 import { useAuth } from './auth/useAuth'
-import { GuestRoute, ProtectedRoute } from './components/ProtectedRoute'
+import { AdminRoute, GuestRoute, ProtectedRoute } from './components/ProtectedRoute'
+import { AdminDashboardPage } from './pages/AdminDashboardPage'
 import { DashboardPage } from './pages/DashboardPage'
 import { LoginPage } from './pages/LoginPage'
 import { MatchCentrePage } from './pages/MatchCentrePage'
@@ -31,6 +32,9 @@ export default function App() {
       </Route>
       <Route element={<ProtectedRoute />}>
         <Route path="/dashboard" element={<DashboardPage />} />
+        <Route element={<AdminRoute />}>
+          <Route path="/admin" element={<AdminDashboardPage />} />
+        </Route>
       </Route>
       <Route path="/matches/:matchId" element={<KeyedMatchCentre />} />
       <Route path="/" element={<HomeRedirect />} />

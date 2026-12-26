@@ -5,6 +5,7 @@ import type {
   CommentaryStats,
 } from '../../types/match'
 import { getAIStatusLabel } from '../../lib/aiApi'
+import { resolveCommentaryDisplay } from '../../lib/commentaryPresentation'
 
 interface AICommentaryProps {
   commentary: CommentaryRecord[]
@@ -128,6 +129,7 @@ export function AICommentary({
           {combinedSeqs.map((seq) => {
             const entry = bySeq.get(seq)
             const ball = ballBySeq.get(seq)
+            const display = resolveCommentaryDisplay(entry)
             const overLabel = entry
               ? `${entry.over}.${entry.ball}`
               : ball
@@ -141,26 +143,26 @@ export function AICommentary({
                   <span className="commentary-seq">#{seq}</span>
                 </div>
                 <div className="ai-commentary-body">
-                  {entry?.status === 'completed' && entry.text ? (
+                  {display.kind === 'ai' ? (
                     <p className="ai-commentary-text">
-                      {entry.text}
-                      {entry.credentialLabel === 'Commentary Fallback' ? (
+                      {display.text}
+                      {display.credentialLabel === 'Commentary Fallback' ? (
                         <span className="section-meta"> (Fallback AI)</span>
                       ) : null}
                     </p>
-                  ) : entry?.status === 'failed' && entry.fallbackText ? (
+                  ) : display.kind === 'fallback' ? (
                     <p className="ai-commentary-muted">
-                      {entry.fallbackText}
+                      {display.text}
                     </p>
-                  ) : entry?.status === 'failed' ? (
+                  ) : display.kind === 'unavailable' && entry?.status === 'failed' ? (
                     <p className="ai-commentary-muted">
                       AI commentary is temporarily unavailable for this ball.
                     </p>
-                  ) : matchStatus === 'live' &&
+                  ) : (display.kind === 'pending' || !entry) && matchStatus === 'live' &&
                     seq >= latestBallSeq - 2 &&
                     (!aiStatus || aiStatus.available) ? (
                     <p className="ai-commentary-pending" role="status">
-                      Generating AI commentary...
+                      {entry ? 'Generating AI commentary...' : 'Waiting for the commentary record...'}
                     </p>
                   ) : (
                     <p className="ai-commentary-muted">

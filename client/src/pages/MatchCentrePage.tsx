@@ -536,6 +536,7 @@ export function MatchCentrePage() {
           ...(typeof event.isFallback === 'boolean'
             ? { isFallback: event.isFallback }
             : {}),
+          ...(event.source ? { source: event.source } : {}),
           ...(event.credentialLabel !== undefined
             ? { credentialLabel: event.credentialLabel }
             : {}),

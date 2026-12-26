@@ -181,7 +181,13 @@ function createOpenAICompatibleCommentaryClient({
     }
   }
 
-  async function generateText({ systemInstruction, prompt, temperature = 0.3, maxOutputTokens = 600 } = {}) {
+  async function generateText({
+    systemInstruction,
+    prompt,
+    temperature = 0.3,
+    maxOutputTokens = 600,
+    jsonMode = true,
+  } = {}) {
     if (!resolveKey()) {
       return { ok: false, provider, errorCode: "missing_api_key", retryable: false, disable: false };
     }
@@ -193,13 +199,15 @@ function createOpenAICompatibleCommentaryClient({
       { role: "system", content: systemInstruction || "Return strict JSON only." },
       { role: "user", content: prompt },
     ];
-    const withJsonMode = await send({
+    const body = {
       model,
       temperature,
       max_tokens: maxOutputTokens,
-      response_format: { type: "json_object" },
       messages,
-    }, 0);
+    };
+    if (!jsonMode) return send(body, 0);
+    body.response_format = { type: "json_object" };
+    const withJsonMode = await send(body, 0);
     if (withJsonMode.ok || withJsonMode.errorCode !== "bad_request") {
       return withJsonMode;
     }

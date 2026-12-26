@@ -1,6 +1,7 @@
 const mongoose = require("mongoose");
 
 const COMMENTARY_STATUSES = ["pending", "processing", "completed", "failed"];
+const COMMENTARY_SOURCES = ["primary_ai", "fallback_provider_ai", "rule_based"];
 
 const commentarySchema = new mongoose.Schema(
   {
@@ -77,6 +78,15 @@ const commentarySchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    source: {
+      type: String,
+      enum: COMMENTARY_SOURCES,
+      default: null,
+    },
+    isBackfill: {
+      type: Boolean,
+      default: false,
+    },
     credentialLabel: {
       type: String,
       enum: ["Commentary Primary", "Commentary Fallback", null],
@@ -98,10 +108,43 @@ const commentarySchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
+    retryCount: {
+      type: Number,
+      required: true,
+      default: 0,
+      min: 0,
+    },
+    nextRetryAt: {
+      type: Date,
+      default: null,
+    },
+    lastError: {
+      type: String,
+      default: null,
+      trim: true,
+      maxlength: 120,
+    },
     errorCode: {
       type: String,
       default: null,
       trim: true,
+    },
+    processingStartedAt: {
+      type: Date,
+      default: null,
+    },
+    processingLeaseUntil: {
+      type: Date,
+      default: null,
+    },
+    processingToken: {
+      type: String,
+      default: null,
+      select: false,
+    },
+    completedAt: {
+      type: Date,
+      default: null,
     },
     generatedAt: {
       type: Date,
@@ -118,6 +161,18 @@ const commentarySchema = new mongoose.Schema(
 commentarySchema.index({ matchId: 1, seq: 1 }, { unique: true });
 commentarySchema.index({ matchId: 1, ballId: 1 }, { unique: true });
 commentarySchema.index({ matchId: 1, seq: -1 });
+commentarySchema.index(
+  { matchId: 1, cycleNumber: 1, innings: 1, seq: 1 },
+  { unique: true },
+);
+commentarySchema.index({
+  status: 1,
+  nextRetryAt: 1,
+  isBackfill: 1,
+  priority: -1,
+  createdAt: 1,
+});
+commentarySchema.index({ status: 1, processingLeaseUntil: 1 });
 
 const Commentary =
   mongoose.models.Commentary || mongoose.model("Commentary", commentarySchema);

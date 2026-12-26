@@ -2,11 +2,13 @@ require("dotenv").config({ quiet: true });
 
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
+const jwt = require("jsonwebtoken");
 const { after, before, test } = require("node:test");
 const mongoose = require("mongoose");
 const app = require("../src/app");
 const connectDB = require("../src/config/db");
 const User = require("../src/models/User");
+const { getJwtSecret } = require("../src/utils/auth");
 
 let server;
 let baseUrl;
@@ -202,6 +204,23 @@ test("signup, login, current-user, and logout flow", async (t) => {
   await t.test("current-user endpoint rejects an invalid token", async () => {
     const response = await request("/me", undefined, "krikbuzz_session=invalid");
     assert.equal(response.status, 401);
+  });
+
+  await t.test("current-user endpoint rejects a modified token", async () => {
+    const modifiedToken = `${bearerToken.slice(0, -1)}${bearerToken.endsWith("a") ? "b" : "a"}`;
+    const response = await request("/me", undefined, undefined, undefined, modifiedToken);
+    assert.equal(response.status, 401);
+  });
+
+  await t.test("current-user endpoint rejects an expired token", async () => {
+    const storedUser = await User.findOne({ email: testEmail });
+    const expiredToken = jwt.sign({}, getJwtSecret(), {
+      subject: storedUser._id.toString(),
+      expiresIn: -1,
+    });
+    const response = await request("/me", undefined, undefined, undefined, expiredToken);
+    assert.equal(response.status, 401);
+    assert.match((await response.json()).message, /expired/i);
   });
 
   await t.test("logout clears the session cookie", async () => {

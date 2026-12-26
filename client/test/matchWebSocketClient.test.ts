@@ -8,6 +8,7 @@ import {
   parseAuxiliaryEventMessage,
   parseBallEventMessage,
 } from '../src/lib/matchWebSocketClient.ts'
+import { resolveCommentaryDisplay } from '../src/lib/commentaryPresentation.ts'
 
 class FakeWebSocket {
   url: string
@@ -326,6 +327,23 @@ test('parseAuxiliaryEventMessage validates chat_message and leaderboard_updated 
   assert.equal(commentaryEvent?.type, 'commentary')
   assert.equal(commentaryEvent?.cycleNumber, 2)
   assert.equal(commentaryEvent?.credentialLabel, 'Commentary Fallback')
+
+  const fallbackEvent = parseAuxiliaryEventMessage(
+    JSON.stringify({
+      type: 'commentary', matchId: 'demo', cycleNumber: 2, seq: 27,
+      innings: 1, over: 4, ball: 3, text: '',
+      fallbackText: '[Rule-based] 4.3: Four!', isFallback: true,
+      status: 'failed', generatedAt: null,
+    }),
+    'demo',
+  )
+  assert.equal(fallbackEvent?.type, 'commentary')
+  if (fallbackEvent?.type === 'commentary') {
+    assert.equal(fallbackEvent.seq, 27)
+    assert.equal(fallbackEvent.fallbackText, '[Rule-based] 4.3: Four!')
+    assert.equal(resolveCommentaryDisplay(fallbackEvent).kind, 'fallback')
+    assert.equal(resolveCommentaryDisplay(fallbackEvent).text, '[Rule-based] 4.3: Four!')
+  }
 
   const cycleEvent = parseAuxiliaryEventMessage(
     JSON.stringify({

@@ -250,6 +250,10 @@ export type AIStatusModule =
   | 'match_summary'
 
 export type CommentaryStatus = 'pending' | 'processing' | 'completed' | 'failed'
+export type CommentarySource =
+  | 'primary_ai'
+  | 'fallback_provider_ai'
+  | 'rule_based'
 
 export interface CommentaryRecord {
   id?: string
@@ -263,6 +267,7 @@ export interface CommentaryRecord {
   text: string
   fallbackText?: string
   isFallback?: boolean
+  source?: CommentarySource | null
   credentialLabel?: string | null
   status: CommentaryStatus
   errorCode: string | null
@@ -321,6 +326,7 @@ export type AuxiliaryWebSocketEvent =
       text: string
       fallbackText?: string
       isFallback?: boolean
+      source?: CommentarySource
       credentialLabel?: string | null
       status: CommentaryStatus
       errorCode?: string | null

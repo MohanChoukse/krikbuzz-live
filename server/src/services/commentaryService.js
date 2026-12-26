@@ -1,20 +1,23 @@
+const crypto = require("node:crypto");
 const Ball = require("../models/Ball");
 const Commentary = require("../models/Commentary");
+const CommentaryBackfillState = require("../models/CommentaryBackfillState");
 const Match = require("../models/Match");
-const { createAIProviderClient } = require("./aiProvider");
-const { getCycleQuery } = require("./matchService");
 const { calculateInningsScore, describeBallOutcome } = require("./scoringService");
+const commentaryProviderRouter = require("./commentaryProviderRouter");
 const websocketService = require("./websocketService");
 
 const DEFAULT_MAX_CONCURRENCY = 1;
-const DEFAULT_MAX_ATTEMPTS = 2;
-const DEFAULT_MAX_QUEUE_SIZE = 200;
-const DEFAULT_MAX_BACKLOG = 3;
+const DEFAULT_MAX_ATTEMPTS = 5;
 const DEFAULT_MIN_INTERVAL_MS = 5000;
-const DEFAULT_RETRY_DELAYS_MS = [5000, 15000, 30000];
+const DEFAULT_RETRY_DELAYS_MS = [5000, 15000, 30000, 60000];
 const DEFAULT_JITTER_MS = 500;
+const DEFAULT_PROCESSING_LEASE_MS = 60000;
+const DEFAULT_UNAVAILABLE_RETRY_MS = 300000;
+const DEFAULT_BACKFILL_BATCH_SIZE = 20;
+const MAX_BACKFILL_BATCH_SIZE = 50;
+const MAX_BACKFILL_BALLS = 1000;
 const MAX_COMMENTARY_TEXT_LENGTH = 360;
-const MAX_COMMENTARY_RETRY_WAIT_MS = 30000;
 
 function calculateRetryDelayMs({
   attemptNumber,
@@ -54,6 +57,7 @@ function formatCommentaryDTO(doc) {
     text: doc.text || "",
     fallbackText: doc.fallbackText || "",
     isFallback: Boolean(doc.isFallback),
+    source: doc.source ?? null,
     credentialLabel: doc.credentialLabel ?? null,
     status: doc.status,
     errorCode: doc.errorCode ?? null,
@@ -65,6 +69,8 @@ function formatCommentaryDTO(doc) {
 function buildBallCommentaryPrompt({ ball, match }) {
   const facts = {
     matchTitle: match?.title || `${ball.matchId}`,
+    matchId: ball.matchId,
+    seq: ball.seq,
     cycleNumber: ball.cycleNumber ?? match?.cycleNumber ?? 1,
     battingTeam: match?.battingTeam || null,
     bowlingTeam: match?.bowlingTeam || null,
@@ -105,18 +111,14 @@ function cleanCommentaryText(rawText) {
 
 function getBallCommentaryPriority(ball) {
   if (!ball) return 10;
-  if (ball.wicket) return 100; // Highest: wickets
-  if (Number(ball.runs) === 6) return 80; // Sixes
-  if (Number(ball.runs) === 4) return 70; // Fours
-  if (ball.legalDelivery && ball.ball === 6) return 60; // End-of-over milestone
+  if (ball.wicket) return 100;
+  if (Number(ball.runs) === 6) return 80;
+  if (Number(ball.runs) === 4) return 70;
+  if (ball.legalDelivery && ball.ball === 6) return 60;
   if (ball.extraType && ball.extraType !== "none") return 30;
   return 10;
 }
 
-/**
- * Clearly labelled deterministic rule-based fallback used ONLY when the AI provider
- * fails or is rate-limited. Never stored in `text` or presented as AI-generated prose.
- */
 function buildRuleBasedFallbackCommentary({ ball, match }) {
   const outcome = ball?.summary || describeBallOutcome(ball || {});
   const team = match?.battingTeam ? `${match.battingTeam} ` : "";
@@ -128,188 +130,244 @@ function buildRuleBasedFallbackCommentary({ ball, match }) {
     ball && Number.isInteger(ball.over) && Number.isInteger(ball.ball)
       ? `${ball.over}.${ball.ball}: `
       : "";
-  return `[Rule-based] ${overPart}${outcome}${scorePart}.`.slice(0, 360);
+  return `[Rule-based] ${overPart}${outcome}${scorePart}.`.slice(0, MAX_COMMENTARY_TEXT_LENGTH);
+}
+
+function getBallKey(ball) {
+  return {
+    matchId: ball.matchId,
+    cycleNumber: ball.cycleNumber ?? 1,
+    innings: ball.innings,
+    seq: ball.seq,
+  };
 }
 
 function createCommentaryService({
   aiClient,
   geminiClient,
+  providerRouter = commentaryProviderRouter,
   eventPublisher = (matchId, payload) =>
     websocketService.publishEvent(matchId, payload),
   maxConcurrency = DEFAULT_MAX_CONCURRENCY,
   maxAttempts = DEFAULT_MAX_ATTEMPTS,
-  maxQueueSize = DEFAULT_MAX_QUEUE_SIZE,
-  maxBacklog = DEFAULT_MAX_BACKLOG,
-  minIntervalMs,
+  minIntervalMs = DEFAULT_MIN_INTERVAL_MS,
   retryDelaysMs = DEFAULT_RETRY_DELAYS_MS,
   jitterMs = DEFAULT_JITTER_MS,
   random = Math.random,
+  processingLeaseMs = DEFAULT_PROCESSING_LEASE_MS,
+  unavailableRetryMs = DEFAULT_UNAVAILABLE_RETRY_MS,
+  pollIntervalMs = 2000,
+  backfillPollIntervalMs = 1500,
   enableRuleBasedFallback = true,
+  matchIdScope = null,
   logger = console,
 } = {}) {
-  const activeClient =
-    aiClient ||
-    geminiClient ||
-    createAIProviderClient({ moduleName: "commentary", tag: "Commentary", logger });
-  const effectiveMinIntervalMs = minIntervalMs !== undefined ? minIntervalMs : DEFAULT_MIN_INTERVAL_MS;
-  const queue = [];
-  const trackedKeys = new Set(); // "${matchId}:${seq}"
-  const finalizedKeys = new Set();
-  const retryTimers = new Set();
-  let activeCount = 0;
-  let fallbackActiveCount = 0;
+  const activeClient = aiClient || geminiClient || providerRouter;
+  let started = false;
   let shuttingDown = false;
   let pumpScheduled = false;
-  let paceTimer = null;
+  let pumping = false;
+  let backfillScheduled = false;
+  let backfilling = false;
+  let activeCount = 0;
   let lastRequestStartedAt = 0;
   let lastLatencyMs = null;
+  let pumpTimer = null;
+  let pumpScheduledAt = null;
+  let backfillTimer = null;
+  let backfillScheduledAt = null;
 
-  function getJobKey(matchId, seq) {
-    return `${matchId}:${seq}`;
+  function logError(scope, error) {
+    logger.error(`${scope}: ${error?.name || "Error"}`);
   }
 
-  function schedulePump(delayMs = 0) {
-    if (pumpScheduled || shuttingDown) {
-      return;
-    }
-    pumpScheduled = true;
-    if (delayMs > 0) {
-      paceTimer = setTimeout(() => {
-        paceTimer = null;
-        pumpScheduled = false;
-        pump();
-      }, delayMs);
-      if (typeof paceTimer.unref === "function") {
-        paceTimer.unref();
-      }
-      return;
-    }
-    setImmediate(() => {
-      pumpScheduled = false;
-      pump();
-    });
-  }
-
-  function scheduleRetry(job, attemptNumber, retryAfterMs = null) {
-    if (shuttingDown) {
-      void saveFallback(job, "shutdown_cancelled");
-      return;
-    }
-    const delay = calculateRetryDelayMs({
-      attemptNumber,
-      retryAfterMs,
-      retryDelaysMs,
-      jitterMs,
-      random,
-    });
-
-    const timer = setTimeout(() => {
-      retryTimers.delete(timer);
-      if (shuttingDown) {
-        trackedKeys.delete(job.key);
-        return;
-      }
-      queue.push(job);
-      schedulePump();
-    }, delay);
-
-    if (typeof timer.unref === "function") {
-      timer.unref();
-    }
-    retryTimers.add(timer);
-  }
-
-  async function saveFallback(job, errorCode, suppliedContext = null) {
-    fallbackActiveCount += 1;
+  function safePublish(matchId, payload) {
     try {
-      const context = suppliedContext || await resolveContext(job);
-      if (!context) return;
-      const { ball, match } = context;
-      const fallbackText = enableRuleBasedFallback
-        ? buildRuleBasedFallbackCommentary({ ball, match })
-        : "";
-      await Commentary.findOneAndUpdate(
-        { matchId: ball.matchId, seq: ball.seq, status: { $ne: "completed" } },
-        {
-          $setOnInsert: {
-            ballId: ball.id || ball._id,
-            innings: ball.innings,
-            over: ball.over,
-            ball: ball.ball,
-          },
-          $set: {
-            cycleNumber: ball.cycleNumber ?? match?.cycleNumber ?? 1,
-            status: "failed",
-            text: "",
-            fallbackText,
-            isFallback: Boolean(fallbackText),
-            credentialLabel: null,
-            errorCode,
-          },
-        },
-        { upsert: true, returnDocument: "after" },
-      );
-      eventPublisher(ball.matchId, {
-        type: "commentary",
-        matchId: ball.matchId,
-        cycleNumber: ball.cycleNumber ?? match?.cycleNumber ?? 1,
-        seq: ball.seq,
-        innings: ball.innings,
-        over: ball.over,
-        ball: ball.ball,
-        text: "",
-        fallbackText,
-        isFallback: Boolean(fallbackText),
-        status: "failed",
-        errorCode,
-        generatedAt: null,
-      });
+      eventPublisher(matchId, payload);
     } catch (error) {
-      if (error?.code !== 11000) {
-        logger.error(`[Commentary:${job.matchId}#${job.seq}] Fallback failed: ${error?.name || "Error"}`);
-      }
-    } finally {
-      trackedKeys.delete(job.key);
-      finalizedKeys.add(job.key);
-      fallbackActiveCount -= 1;
+      logError(`[Commentary:${matchId}#${payload.seq}] Broadcast failed`, error);
     }
+  }
+
+  function clearLeaseUpdate() {
+    return {
+      $unset: {
+        processingStartedAt: 1,
+        processingLeaseUntil: 1,
+        processingToken: 1,
+      },
+    };
+  }
+
+  async function ensurePersistentBall(ball) {
+    if (!ball || !ball.matchId || !Number.isInteger(ball.seq)) {
+      throw new TypeError("A persisted ball with matchId and integer seq is required.");
+    }
+    if (ball._id || ball.id) return ball;
+    const storedBall = await Ball.findOne({
+      matchId: ball.matchId,
+      seq: ball.seq,
+    }).lean();
+    if (!storedBall) {
+      throw new Error(`Persisted ball ${ball.matchId}#${ball.seq} was not found.`);
+    }
+    return storedBall;
+  }
+
+  async function ensureJobForBall(ballInput, { isBackfill = false } = {}) {
+    const ball = await ensurePersistentBall(ballInput);
+    const key = getBallKey(ball);
+    const priority = getBallCommentaryPriority(ball) + (isBackfill ? 0 : 1000);
+    const insertFields = {
+      ...key,
+      ballId: ball._id || ball.id,
+      over: ball.over,
+      ball: ball.ball,
+      isBackfill,
+      priority,
+      status: "pending",
+      retryCount: 0,
+      attempts: 0,
+      nextRetryAt: null,
+      text: "",
+      fallbackText: "",
+      isFallback: false,
+    };
+    try {
+      const result = await Commentary.updateOne(
+        key,
+        { $setOnInsert: insertFields },
+        { upsert: true, setDefaultsOnInsert: true, runValidators: true },
+      );
+      return {
+        created: Boolean(result.upsertedCount),
+        commentary: await Commentary.findOne(key).lean(),
+      };
+    } catch (error) {
+      if (error?.code !== 11000) throw error;
+      return {
+        created: false,
+        commentary: await Commentary.findOne(key).lean(),
+      };
+    }
+  }
+
+  async function enqueueBall({ ball, match } = {}) {
+    if (shuttingDown) return { queued: false, reason: "shutting_down" };
+    try {
+      const result = await ensureJobForBall(ball);
+      if (started && result.commentary?.status === "pending") schedulePump(0);
+      return {
+        queued: true,
+        created: result.created,
+        duplicate: !result.created,
+        priority: result.commentary?.priority ?? getBallCommentaryPriority(ball),
+      };
+    } catch (error) {
+      logError(`[Commentary:${ball?.matchId || "unknown"}#${ball?.seq || "?"}] Enqueue failed`, error);
+      throw error;
+    }
+  }
+
+  async function recoverExpiredProcessingJobs() {
+    const now = new Date();
+    const expiredFilter = {
+      status: "processing",
+      ...(matchIdScope ? { matchId: matchIdScope } : {}),
+      $or: [
+        { processingLeaseUntil: { $lte: now } },
+        { processingLeaseUntil: null },
+        { processingLeaseUntil: { $exists: false } },
+      ],
+    };
+    const recoveryUpdate = {
+      $set: {
+        status: "pending",
+        nextRetryAt: now,
+        lastError: "processing_lease_expired",
+        errorCode: "processing_lease_expired",
+      },
+      $unset: {
+        processingStartedAt: 1,
+        processingLeaseUntil: 1,
+        processingToken: 1,
+      },
+    };
+    const [attempted, unattempted] = await Promise.all([
+      Commentary.updateMany(
+        { ...expiredFilter, attempts: { $gt: 0 } },
+        { ...recoveryUpdate, $inc: { attempts: -1 } },
+      ),
+      Commentary.updateMany(
+        {
+          ...expiredFilter,
+          $and: [
+            {
+              $or: [
+                { attempts: { $lte: 0 } },
+                { attempts: { $exists: false } },
+              ],
+            },
+          ],
+        },
+        recoveryUpdate,
+      ),
+    ]);
+    return (attempted.modifiedCount || 0) + (unattempted.modifiedCount || 0);
+  }
+
+  async function claimNextJob() {
+    const now = new Date();
+    const filter = {
+      status: "pending",
+      attempts: { $lt: maxAttempts },
+      $or: [{ nextRetryAt: null }, { nextRetryAt: { $lte: now } }],
+      ...(matchIdScope ? { matchId: matchIdScope } : {}),
+    };
+    return Commentary.findOneAndUpdate(
+      filter,
+      {
+        $set: {
+          status: "processing",
+          processingStartedAt: now,
+          processingLeaseUntil: new Date(now.getTime() + processingLeaseMs),
+          processingToken: crypto.randomUUID(),
+        },
+        $inc: { attempts: 1 },
+      },
+      {
+        returnDocument: "after",
+        sort: { isBackfill: 1, priority: -1, createdAt: 1 },
+        runValidators: true,
+      },
+    )
+      .select("+processingToken")
+      .lean();
   }
 
   async function resolveContext(job) {
-    let ball = job.ball;
-    let match = job.match;
+    const ball = await Ball.findOne({
+      matchId: job.matchId,
+      cycleNumber: job.cycleNumber ?? 1,
+      innings: job.innings,
+      seq: job.seq,
+    }).lean();
+    if (!ball) return null;
 
-    if (!ball || !ball.id) {
-      const dbBall = await Ball.findOne({
-        matchId: job.matchId,
-        seq: job.seq,
-      }).lean();
-      if (!dbBall) {
-        return null;
-      }
-      ball = {
-        ...dbBall,
-        id: dbBall._id.toString(),
-        summary: describeBallOutcome(dbBall),
-      };
-    }
-
-    if (!match) {
-      const dbMatch = await Match.findOne({ matchId: job.matchId }).lean();
-      if (dbMatch) {
-        const cycleNumber = ball.cycleNumber ?? dbMatch.cycleNumber ?? 1;
-        const score = calculateInningsScore(
-          await Ball.find({
-            matchId: job.matchId,
-            innings: ball.innings,
-            ...getCycleQuery(cycleNumber),
-            seq: { $lte: ball.seq },
-          })
-            .select("innings seq runs extras extraType wicket legalDelivery totalRuns")
-            .lean(),
-          ball.innings,
-        );
-        match = {
+    const dbMatch = await Match.findOne({ matchId: job.matchId }).lean();
+    const cycleNumber = ball.cycleNumber ?? 1;
+    const inningsBalls = await Ball.find({
+      matchId: job.matchId,
+      cycleNumber,
+      innings: ball.innings,
+      seq: { $lte: ball.seq },
+    })
+      .select("innings seq runs extras extraType wicket legalDelivery totalRuns")
+      .sort({ seq: 1 })
+      .lean();
+    const score = calculateInningsScore(inningsBalls, ball.innings);
+    const match = dbMatch
+      ? {
           title: dbMatch.title,
           cycleNumber,
           battingTeam: dbMatch.battingTeam,
@@ -318,273 +376,850 @@ function createCommentaryService({
           wickets: score.wickets,
           currentOver: score.over,
           target: dbMatch.target ?? null,
+        }
+      : {
+          cycleNumber,
+          score: score.runs,
+          wickets: score.wickets,
+          currentOver: score.over,
         };
-      }
-    }
-
-    return { ball, match };
+    return {
+      ball: { ...ball, id: ball._id.toString(), summary: describeBallOutcome(ball) },
+      match,
+    };
   }
 
-  async function processJob(job) {
-    const context = await resolveContext(job);
-    if (!context) {
-      trackedKeys.delete(job.key);
-      return;
-    }
+  async function renewLease(job) {
+    const nextLease = new Date(Date.now() + processingLeaseMs);
+    const result = await Commentary.updateOne(
+      { _id: job._id, status: "processing", processingToken: job.processingToken },
+      { $set: { processingLeaseUntil: nextLease } },
+    );
+    return result.matchedCount === 1;
+  }
 
-    const { ball, match } = context;
-
-    const priority = job.priority ?? getBallCommentaryPriority(ball);
-    // Atomically claim/create the single commentary doc per (matchId, seq).
-    let doc;
+  async function getProviderCooldownDelay() {
     try {
-      doc = await Commentary.findOneAndUpdate(
-        { matchId: ball.matchId, seq: ball.seq, status: { $ne: "completed" } },
-        {
-          $setOnInsert: {
-            matchId: ball.matchId,
-            ballId: ball.id || ball._id,
-            seq: ball.seq,
-            innings: ball.innings,
-            over: ball.over,
-            ball: ball.ball,
-          },
-          $set: {
-            status: "processing",
-            cycleNumber: ball.cycleNumber ?? match?.cycleNumber ?? 1,
-            priority,
-          },
-          $inc: { attempts: 1 },
-        },
-        { upsert: true, returnDocument: "after" },
+      const metrics = activeClient.getPublicMetrics?.();
+      const providers = metrics?.providers || [];
+      return providers.reduce(
+        (largest, provider) =>
+          Math.max(largest, Number(provider.cooldownRemainingMs) || 0),
+        0,
       );
     } catch (error) {
-      if (error && error.code === 11000) {
-        // Already exists and completed (or concurrently claimed).
-        trackedKeys.delete(job.key);
+      logError("[Commentary] Provider cooldown lookup failed", error);
+      return 0;
+    }
+  }
+
+  async function saveFailure(job, errorCode, {
+    retryable = true,
+    retryAfterMs = null,
+    attempts = [],
+    fallbackText = "",
+  } = {}) {
+    const allProvidersSkipped =
+      attempts.length > 0 && attempts.every((attempt) => attempt.skipped);
+    const cooldownMs = Math.max(
+      Number(retryAfterMs) || 0,
+      await getProviderCooldownDelay(),
+    );
+    const waitingForProvider =
+      allProvidersSkipped ||
+      cooldownMs > 0 ||
+      ["all_providers_unavailable", "daily_quota_exhausted", "rate_limited"].includes(
+        errorCode,
+      );
+    const shouldRetry =
+      waitingForProvider ||
+      (retryable && job.attempts < maxAttempts);
+    const nextRetryAt = shouldRetry
+      ? new Date(
+          Date.now() +
+            calculateRetryDelayMs({
+              attemptNumber: job.attempts,
+              retryAfterMs:
+                waitingForProvider && cooldownMs === 0
+                  ? unavailableRetryMs
+                  : cooldownMs || retryAfterMs,
+              retryDelaysMs,
+              jitterMs,
+              random,
+            }),
+        )
+      : null;
+    const source = fallbackText ? "rule_based" : null;
+    const update = {
+      $set: {
+        status: shouldRetry ? "pending" : "failed",
+        text: "",
+        fallbackText,
+        isFallback: Boolean(fallbackText),
+        credentialLabel: null,
+        errorCode,
+        lastError: errorCode,
+        nextRetryAt,
+      },
+      ...clearLeaseUpdate(),
+    };
+    if (source) update.$set.source = source;
+    else update.$unset.source = 1;
+    if (allProvidersSkipped) update.$inc = { attempts: -1 };
+    else if (job.attempts > 1) update.$inc = { retryCount: 1 };
+    const saved = await Commentary.findOneAndUpdate(
+      {
+        _id: job._id,
+        status: "processing",
+        processingToken: job.processingToken,
+      },
+      update,
+      { returnDocument: "after" },
+    ).lean();
+
+    if (!saved) return false;
+    safePublish(job.matchId, {
+      type: "commentary",
+      matchId: job.matchId,
+      cycleNumber: job.cycleNumber,
+      seq: job.seq,
+      innings: job.innings,
+      over: job.over,
+      ball: job.ball,
+      text: "",
+      fallbackText,
+      isFallback: Boolean(fallbackText),
+      source,
+      status: saved.status,
+      errorCode,
+      generatedAt: null,
+    });
+    return true;
+  }
+
+  async function processClaimedJob(job) {
+    let leaseTimer = null;
+    let renewingLease = false;
+    try {
+      leaseTimer = setInterval(async () => {
+        if (renewingLease) return;
+        renewingLease = true;
+        try {
+          const renewed = await renewLease(job);
+          if (!renewed && leaseTimer) clearInterval(leaseTimer);
+        } catch (error) {
+          logError(`[Commentary:${job.matchId}#${job.seq}] Lease renewal failed`, error);
+        } finally {
+          renewingLease = false;
+        }
+      }, Math.max(25, Math.floor(processingLeaseMs / 3)));
+      if (typeof leaseTimer.unref === "function") leaseTimer.unref();
+
+      const context = await resolveContext(job);
+      if (!context) {
+        await saveFailure(job, "ball_not_found", { retryable: false });
         return;
       }
-      throw error;
-    }
 
-    if (!doc || doc.status === "completed") {
-      trackedKeys.delete(job.key);
-      return;
-    }
+      const startedAt = Date.now();
+      let aiResult;
+      try {
+        aiResult = await activeClient.generateText({
+          systemInstruction: COMMENTARY_SYSTEM_INSTRUCTION,
+          prompt: buildBallCommentaryPrompt(context),
+          temperature: 0.3,
+          maxOutputTokens: 120,
+          jsonMode: false,
+          dedupeKey: `commentary:${job.matchId}:${job.cycleNumber}:${job.innings}:${job.seq}`,
+        });
+      } catch (error) {
+        logError(`[Commentary:${job.matchId}#${job.seq}] Provider request failed`, error);
+        aiResult = {
+          ok: false,
+          errorCode: "network_error",
+          retryable: true,
+          attempts: [],
+        };
+      }
+      lastLatencyMs =
+        typeof aiResult?.latencyMs === "number"
+          ? aiResult.latencyMs
+          : Date.now() - startedAt;
 
-    const currentAttempt = doc.attempts || 1;
-    const prompt = buildBallCommentaryPrompt({ ball, match });
-    const aiResult = await activeClient.generateText({
-      prompt,
-      dedupeKey: `commentary:${ball.matchId}:${ball.seq}`,
-      systemInstruction: COMMENTARY_SYSTEM_INSTRUCTION,
-      temperature: 0.4,
-      maxOutputTokens: 120,
-    });
-    if (typeof aiResult.latencyMs === "number") {
-      lastLatencyMs = aiResult.latencyMs;
-    }
+      const text = aiResult?.ok ? cleanCommentaryText(aiResult.text) : "";
+      if (!text) {
+        const code = aiResult?.ok
+          ? "empty_response"
+          : aiResult?.errorCode || "ai_error";
+        const fallbackText = enableRuleBasedFallback
+          ? buildRuleBasedFallbackCommentary(context)
+          : "";
+        await saveFailure(job, code, {
+          retryable: aiResult?.ok ? true : Boolean(aiResult?.retryable),
+          retryAfterMs: aiResult?.retryAfterMs,
+          attempts: aiResult?.attempts || [],
+          fallbackText,
+        });
+        return;
+      }
 
-    const cleanedText = aiResult.ok ? cleanCommentaryText(aiResult.text) : "";
-
-    if (aiResult.ok && cleanedText.length > 0) {
+      const provider = aiResult.provider || "gemini";
+      const isProviderFallback =
+        provider !== "gemini" ||
+        aiResult.credentialLabel === "Commentary Fallback";
+      const source = isProviderFallback
+        ? "fallback_provider_ai"
+        : "primary_ai";
+      const credentialLabel =
+        aiResult.credentialLabel ||
+        (source === "primary_ai"
+          ? "Commentary Primary"
+          : "Commentary Fallback");
       const generatedAt = new Date();
-      const updated = await Commentary.findOneAndUpdate(
-        { _id: doc._id },
-        {
-          $set: {
-            text: cleanedText,
-            credentialLabel: aiResult.credentialLabel || "Commentary Primary",
-            status: "completed",
-            errorCode: null,
-            generatedAt,
-          },
+      const successUpdate = {
+        $set: {
+          text,
+          fallbackText: "",
+          isFallback: false,
+          source,
+          credentialLabel,
+          status: "completed",
+          errorCode: null,
+          lastError: null,
+          nextRetryAt: null,
+          generatedAt,
+          completedAt: generatedAt,
         },
+        ...clearLeaseUpdate(),
+      };
+      if (job.attempts > 1) successUpdate.$inc = { retryCount: 1 };
+      const saved = await Commentary.findOneAndUpdate(
+        {
+          _id: job._id,
+          status: "processing",
+          processingToken: job.processingToken,
+        },
+        successUpdate,
         { returnDocument: "after" },
       ).lean();
 
-      trackedKeys.delete(job.key);
-      finalizedKeys.add(job.key);
-
-      eventPublisher(ball.matchId, {
+      if (!saved) return;
+      safePublish(job.matchId, {
         type: "commentary",
-        matchId: ball.matchId,
-        cycleNumber: ball.cycleNumber ?? 1,
-        seq: ball.seq,
-        innings: ball.innings,
-        over: ball.over,
-        ball: ball.ball,
-        text: updated.text,
-        credentialLabel: updated.credentialLabel ?? null,
+        matchId: job.matchId,
+        cycleNumber: job.cycleNumber,
+        seq: job.seq,
+        innings: job.innings,
+        over: job.over,
+        ball: job.ball,
+        text: saved.text,
+        fallbackText: "",
+        isFallback: false,
+        source,
+        credentialLabel,
         status: "completed",
         generatedAt: generatedAt.toISOString(),
       });
-      return;
-    }
-
-    const errorCode = aiResult.ok ? "empty_response" : aiResult.errorCode || "ai_error";
-    const retryable = aiResult.ok ? true : Boolean(aiResult.retryable);
-    const retryAfterMs = aiResult.ok ? null : aiResult.retryAfterMs ?? null;
-
-    const retryWaitIsShort = !retryAfterMs || retryAfterMs <= MAX_COMMENTARY_RETRY_WAIT_MS;
-    if (retryable && retryWaitIsShort && currentAttempt < maxAttempts && !shuttingDown) {
-      await Commentary.updateOne(
-        { _id: doc._id, status: { $ne: "completed" } },
-        { $set: { status: "pending", errorCode } },
-      );
-      scheduleRetry(job, currentAttempt, retryAfterMs);
-      return;
-    }
-
-    await saveFallback(job, errorCode, context);
-  }
-
-  function pump() {
-    while (activeCount < maxConcurrency && queue.length > 0 && !shuttingDown) {
-      // Respect minimum pacing between requests (e.g. for remote RPM quotas).
-      if (effectiveMinIntervalMs > 0 && lastRequestStartedAt > 0) {
-        const elapsed = Date.now() - lastRequestStartedAt;
-        if (elapsed < effectiveMinIntervalMs) {
-          schedulePump(effectiveMinIntervalMs - elapsed);
-          return;
-        }
-      }
-
-      const job = queue.shift();
-      lastRequestStartedAt = Date.now();
-      activeCount += 1;
-      void processJob(job)
-        .catch((error) => {
-          logger.error(
-            `[Commentary:${job.matchId}#${job.seq}] Worker error: ${error?.name || "Error"}`,
-          );
-          // Never leave the Commentary record stranded in "processing" on unexpected errors.
-          void saveFallback(job, "worker_error");
-        })
-        .finally(() => {
-          activeCount -= 1;
-          schedulePump();
-        });
-    }
-  }
-
-  /**
-   * Non-blocking enqueue called AFTER a ball is persisted and broadcast.
-   * Never awaits Gemini and never throws into the simulator loop.
-   */
-  function enqueueBall({ ball, match }) {
-    try {
-      if (shuttingDown || !ball || !ball.matchId || !Number.isInteger(ball.seq)) {
-        return { queued: false, reason: "invalid_or_shutting_down" };
-      }
-
-      const key = getJobKey(ball.matchId, ball.seq);
-      if (trackedKeys.has(key)) {
-        return { queued: false, reason: "duplicate" };
-      }
-      if (finalizedKeys.has(key)) {
-        return { queued: false, reason: "duplicate" };
-      }
-
-      const priority = getBallCommentaryPriority(ball);
-      trackedKeys.add(key);
-      const job = {
-        key,
-        matchId: ball.matchId,
-        seq: ball.seq,
-        priority,
-        enqueuedAt: Date.now(),
-        ball: { ...ball },
-        match: match ? { ...match } : null,
-      };
-      if (
-        typeof activeClient.getCommentaryQuotaStatus === "function" &&
-        activeClient.getCommentaryQuotaStatus().bothExhausted
-      ) {
-        void saveFallback(job, "daily_quota_exhausted");
-        return { queued: true, fallback: true, reason: "both_credentials_exhausted" };
-      }
-      if (
-        typeof activeClient.getCooldownRemainingMs === "function" &&
-        activeClient.getCooldownRemainingMs() > MAX_COMMENTARY_RETRY_WAIT_MS
-      ) {
-        void saveFallback(job, "rate_limited");
-        return { queued: true, fallback: true, reason: "cooldown_fallback" };
-      }
-      if (queue.length >= Math.min(maxBacklog, maxQueueSize)) {
-        void saveFallback(job, "backlog");
-        return { queued: true, fallback: true, reason: "backlog_fallback" };
-      }
-      queue.push(job);
-      // Prioritize wickets, sixes, fours, and end-of-over deliveries ahead of routine dots/singles.
-      queue.sort((a, b) => {
-        if ((b.priority || 0) !== (a.priority || 0)) {
-          return (b.priority || 0) - (a.priority || 0);
-        }
-        return (a.enqueuedAt || 0) - (b.enqueuedAt || 0);
-      });
-      schedulePump();
-      return { queued: true, priority };
     } catch (error) {
-      logger.error(`[Commentary] Enqueue error: ${error?.name || "Error"}`);
-      return { queued: false, reason: "error" };
+      logError(`[Commentary:${job.matchId}#${job.seq}] Worker failed`, error);
+      const fallbackText = enableRuleBasedFallback
+        ? `[Rule-based] ${job.over}.${job.ball}: Commentary generation is temporarily unavailable.`
+        : "";
+      try {
+        await saveFailure(job, "worker_error", {
+          retryable: true,
+          fallbackText,
+        });
+      } catch (saveError) {
+        logError(`[Commentary:${job.matchId}#${job.seq}] Failure state save failed`, saveError);
+      }
+    } finally {
+      if (leaseTimer) clearInterval(leaseTimer);
     }
+  }
+
+  async function getNextPumpDelay() {
+    const filter = {
+      ...(matchIdScope ? { matchId: matchIdScope } : {}),
+    };
+    const [pending, processing] = await Promise.all([
+      Commentary.findOne({
+        ...filter,
+        status: "pending",
+        attempts: { $lt: maxAttempts },
+      })
+        .select("nextRetryAt")
+        .sort({ nextRetryAt: 1, createdAt: 1 })
+        .lean(),
+      Commentary.findOne({ ...filter, status: "processing" })
+        .select("processingLeaseUntil")
+        .sort({ processingLeaseUntil: 1 })
+        .lean(),
+    ]);
+    const now = Date.now();
+    const times = [];
+    if (pending) times.push(pending.nextRetryAt ? new Date(pending.nextRetryAt).getTime() : now);
+    if (processing?.processingLeaseUntil) {
+      times.push(new Date(processing.processingLeaseUntil).getTime());
+    }
+    if (!times.length) return null;
+    return Math.max(250, Math.min(...times) - now);
+  }
+
+  function schedulePump(delayMs = 0) {
+    if (!started || shuttingDown) return;
+    const runAt = Date.now() + Math.max(0, delayMs);
+    if (pumpTimer && pumpScheduledAt !== null && pumpScheduledAt <= runAt) return;
+    if (pumpTimer) clearTimeout(pumpTimer);
+    pumpScheduled = true;
+    pumpScheduledAt = runAt;
+    pumpTimer = setTimeout(() => {
+      pumpScheduled = false;
+      pumpScheduledAt = null;
+      pumpTimer = null;
+      void pump();
+    }, Math.max(0, runAt - Date.now()));
+    if (typeof pumpTimer.unref === "function") pumpTimer.unref();
+  }
+
+  async function pump() {
+    if (!started || shuttingDown || pumping) return;
+    pumping = true;
+    try {
+      await recoverExpiredProcessingJobs();
+      while (started && !shuttingDown && activeCount < maxConcurrency) {
+        const elapsed = Date.now() - lastRequestStartedAt;
+        if (lastRequestStartedAt > 0 && elapsed < minIntervalMs) {
+          schedulePump(minIntervalMs - elapsed);
+          break;
+        }
+        const job = await claimNextJob();
+        if (!job) break;
+        lastRequestStartedAt = Date.now();
+        activeCount += 1;
+        void processClaimedJob(job)
+          .finally(() => {
+            activeCount -= 1;
+            schedulePump(0);
+          });
+      }
+    } catch (error) {
+      logError("[Commentary] Queue pump failed", error);
+    } finally {
+      pumping = false;
+      if (started && !shuttingDown && activeCount < maxConcurrency && !pumpTimer) {
+        try {
+          const delay = await getNextPumpDelay();
+          if (delay !== null) schedulePump(delay);
+        } catch (error) {
+          logError("[Commentary] Queue reschedule failed", error);
+          schedulePump(pollIntervalMs);
+        }
+      }
+    }
+  }
+
+  async function runBackfillBatch() {
+    if (backfilling || shuttingDown) return { processed: 0 };
+    backfilling = true;
+    const token = crypto.randomUUID();
+    let shouldContinue = false;
+    try {
+      const now = new Date();
+      const state = await CommentaryBackfillState.findOneAndUpdate(
+        {
+          status: "running",
+          ...(matchIdScope ? { matchId: matchIdScope } : {}),
+          $or: [{ leaseUntil: null }, { leaseUntil: { $lte: now } }, { leaseUntil: { $exists: false } }],
+        },
+        {
+          $set: {
+            leaseToken: token,
+            leaseUntil: new Date(now.getTime() + Math.max(processingLeaseMs, 60000)),
+          },
+        },
+        { returnDocument: "after", sort: { startedAt: 1 } },
+      )
+        .select("+leaseToken")
+        .lean();
+      if (!state) return { processed: 0 };
+      shouldContinue = true;
+
+      const remaining = Math.max(0, state.targetBallCount - state.scannedBalls);
+      const limit = Math.min(state.batchSize, remaining);
+      const balls = limit
+        ? await Ball.find({
+            matchId: state.matchId,
+            seq: { $gt: state.cursorSeq },
+          })
+            .sort({ seq: 1 })
+            .limit(limit)
+            .lean()
+        : [];
+      let jobsCreated = 0;
+      for (const ball of balls) {
+        const existing = await Commentary.exists(getBallKey(ball));
+        if (existing) continue;
+        const result = await ensureJobForBall(ball, { isBackfill: true });
+        if (result.created) jobsCreated += 1;
+        if (started) schedulePump(0);
+      }
+
+      const newScanned = state.scannedBalls + balls.length;
+      const lastSeq = balls.length ? balls[balls.length - 1].seq : state.cursorSeq;
+      const targetReached = newScanned >= state.targetBallCount;
+      const moreBallsRemain =
+        targetReached &&
+        balls.length === limit &&
+        balls.length > 0 &&
+        Boolean(await Ball.exists({
+          matchId: state.matchId,
+          seq: { $gt: lastSeq },
+        }));
+      const completed = balls.length < limit || (targetReached && !moreBallsRemain);
+      const pausedAtLimit = targetReached && moreBallsRemain;
+      shouldContinue = !completed && !pausedAtLimit;
+      const progressUpdate = {
+        $set: { cursorSeq: lastSeq },
+        $inc: { scannedBalls: balls.length, jobsCreated },
+      };
+      if (completed) {
+        progressUpdate.$set.status = "completed";
+        progressUpdate.$set.completedAt = new Date();
+      } else if (pausedAtLimit) {
+        progressUpdate.$set.status = "paused";
+      }
+      await CommentaryBackfillState.updateOne(
+        { matchId: state.matchId, leaseToken: token },
+        progressUpdate,
+      );
+      return {
+        processed: balls.length,
+        jobsCreated,
+        completed,
+        paused: pausedAtLimit,
+      };
+    } catch (error) {
+      shouldContinue = true;
+      logError("[Commentary] Backfill batch failed", error);
+      await CommentaryBackfillState.updateOne(
+        { leaseToken: token },
+        { $set: { lastError: error?.name || "backfill_error" } },
+      );
+      return { processed: 0, error: true };
+    } finally {
+      await CommentaryBackfillState.updateOne(
+        { leaseToken: token },
+        { $set: { leaseToken: null, leaseUntil: null } },
+      );
+      backfilling = false;
+      if (started && !shuttingDown && shouldContinue) {
+        scheduleBackfill(backfillPollIntervalMs);
+      }
+    }
+  }
+
+  function scheduleBackfill(delayMs = 0) {
+    if (!started || shuttingDown) return;
+    const runAt = Date.now() + Math.max(0, delayMs);
+    if (backfillTimer && backfillScheduledAt !== null && backfillScheduledAt <= runAt) return;
+    if (backfillTimer) clearTimeout(backfillTimer);
+    backfillScheduled = true;
+    backfillScheduledAt = runAt;
+    backfillTimer = setTimeout(() => {
+      backfillScheduled = false;
+      backfillScheduledAt = null;
+      backfillTimer = null;
+      void runBackfillBatch();
+    }, Math.max(0, runAt - Date.now()));
+    if (typeof backfillTimer.unref === "function") backfillTimer.unref();
+  }
+
+  async function start({ recover = true } = {}) {
+    shuttingDown = false;
+    await Promise.all([Commentary.init(), CommentaryBackfillState.init()]);
+    const legacyScope = matchIdScope ? { matchId: matchIdScope } : {};
+    await Commentary.updateMany(
+      { ...legacyScope, attempts: { $exists: false } },
+      { $set: { attempts: 0 } },
+    );
+    await Commentary.updateMany(
+      {
+        ...legacyScope,
+        $or: [
+          { retryCount: { $exists: false } },
+          { retryCount: 0, attempts: { $gt: 1 } },
+        ],
+      },
+      [
+        {
+          $set: {
+            retryCount: {
+              $max: [0, { $subtract: ["$attempts", 1] }],
+            },
+          },
+        },
+      ],
+      { updatePipeline: true },
+    );
+    if (recover) await recoverExpiredProcessingJobs();
+    started = true;
+    schedulePump(0);
+    scheduleBackfill(0);
+    return { started: true };
+  }
+
+  async function startBackfill({
+    matchId,
+    batchSize = DEFAULT_BACKFILL_BATCH_SIZE,
+    maxBalls = 100,
+  } = {}) {
+    if (!matchId || !Number.isInteger(maxBalls) || maxBalls < 1 || maxBalls > MAX_BACKFILL_BALLS) {
+      throw new TypeError(`matchId and maxBalls (1-${MAX_BACKFILL_BALLS}) are required.`);
+    }
+    const safeBatchSize = Math.min(
+      MAX_BACKFILL_BATCH_SIZE,
+      Math.max(1, Number.isInteger(batchSize) ? batchSize : DEFAULT_BACKFILL_BATCH_SIZE),
+    );
+    const state = await CommentaryBackfillState.findOneAndUpdate(
+      { matchId },
+      {
+        $set: {
+          status: "running",
+          cursorSeq: 0,
+          batchSize: safeBatchSize,
+          targetBallCount: maxBalls,
+          scannedBalls: 0,
+          jobsCreated: 0,
+          leaseToken: null,
+          leaseUntil: null,
+          lastError: null,
+          startedAt: new Date(),
+          completedAt: null,
+        },
+      },
+      { upsert: true, returnDocument: "after", runValidators: true },
+    ).lean();
+    if (started) scheduleBackfill(0);
+    return state;
+  }
+
+  async function pauseBackfill(matchId) {
+    const state = await CommentaryBackfillState.findOneAndUpdate(
+      { matchId, status: "running" },
+      { $set: { status: "paused" } },
+      { returnDocument: "after" },
+    ).lean();
+    return state;
+  }
+
+  async function resumeBackfill({
+    matchId,
+    maxBalls = 100,
+    batchSize,
+  } = {}) {
+    if (!matchId || !Number.isInteger(maxBalls) || maxBalls < 1 || maxBalls > MAX_BACKFILL_BALLS) {
+      throw new TypeError(`matchId and maxBalls (1-${MAX_BACKFILL_BALLS}) are required.`);
+    }
+    if (
+      batchSize !== undefined &&
+      (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > MAX_BACKFILL_BATCH_SIZE)
+    ) {
+      throw new TypeError(`batchSize must be between 1 and ${MAX_BACKFILL_BATCH_SIZE}.`);
+    }
+    const state = await CommentaryBackfillState.findOne(
+      { matchId, status: "paused" },
+    ).lean();
+    if (!state) return null;
+    const resumed = await CommentaryBackfillState.findOneAndUpdate(
+      { _id: state._id, status: "paused", scannedBalls: state.scannedBalls },
+      {
+        $set: {
+          status: "running",
+          targetBallCount: state.scannedBalls + maxBalls,
+          ...(Number.isInteger(batchSize)
+            ? { batchSize: Math.min(MAX_BACKFILL_BATCH_SIZE, Math.max(1, batchSize)) }
+            : {}),
+          lastError: null,
+        },
+      },
+      { returnDocument: "after", runValidators: true },
+    ).lean();
+    if (started && resumed) scheduleBackfill(0);
+    return resumed;
+  }
+
+  async function retryFailedJobs({ matchId, limit = 100 } = {}) {
+    const safeLimit = Math.min(100, Math.max(1, Number(limit) || 100));
+    const filter = {
+      status: { $in: ["failed", "pending"] },
+      $or: [{ status: "failed" }, { attempts: { $gte: maxAttempts } }],
+      ...(matchId ? { matchId } : {}),
+      ...(matchIdScope ? { matchId: matchIdScope } : {}),
+    };
+    const rows = await Commentary.find(filter).select("_id").limit(safeLimit).lean();
+    const ids = rows.map((row) => row._id);
+    if (!ids.length) return { requeued: 0 };
+    const result = await Commentary.updateMany(
+      { _id: { $in: ids } },
+      {
+        $set: {
+          status: "pending",
+          retryCount: 0,
+          attempts: 0,
+          nextRetryAt: new Date(),
+          lastError: null,
+        },
+      },
+    );
+    if (started) schedulePump(0);
+    return { requeued: result.modifiedCount || 0 };
+  }
+
+  async function getBackfillProgress() {
+    const state = await CommentaryBackfillState.findOne(
+      matchIdScope ? { matchId: matchIdScope } : {},
+    )
+      .sort({ updatedAt: -1 })
+      .lean();
+    if (!state) {
+      return {
+        matchId: null,
+        status: "idle",
+        cursorSeq: 0,
+        scannedBalls: 0,
+        targetBallCount: 0,
+        jobsCreated: 0,
+      };
+    }
+    return {
+      matchId: state.matchId,
+      status: state.status,
+      cursorSeq: state.cursorSeq,
+      scannedBalls: state.scannedBalls,
+      targetBallCount: state.targetBallCount,
+      jobsCreated: state.jobsCreated,
+      startedAt: state.startedAt,
+      completedAt: state.completedAt,
+      lastError: state.lastError,
+    };
+  }
+
+  async function getStats() {
+    if (typeof activeClient.restore === "function") await activeClient.restore();
+    const commentaryScope = matchIdScope ? { matchId: matchIdScope } : {};
+    const ballScope = matchIdScope ? { matchId: matchIdScope } : {};
+    const now = new Date();
+    const retryCountValue = {
+      $cond: [
+        {
+          $and: [
+            { $eq: [{ $ifNull: ["$retryCount", 0] }, 0] },
+            { $gt: [{ $ifNull: ["$attempts", 0] }, 1] },
+          ],
+        },
+        { $subtract: [{ $ifNull: ["$attempts", 0] }, 1] },
+        { $ifNull: ["$retryCount", 0] },
+      ],
+    };
+    const [
+      totalBalls,
+      totalCommentaryRecords,
+      pendingJobs,
+      processingJobs,
+      failedJobs,
+      expiredProcessingLeases,
+      oldestPending,
+      retryAggregate,
+      sourceRows,
+      missingRows,
+      backfillProgress,
+    ] = await Promise.all([
+      Ball.countDocuments(ballScope),
+      Commentary.countDocuments(commentaryScope),
+      Commentary.countDocuments({ ...commentaryScope, status: "pending" }),
+      Commentary.countDocuments({ ...commentaryScope, status: "processing" }),
+      Commentary.countDocuments({ ...commentaryScope, status: "failed" }),
+      Commentary.countDocuments({
+        ...commentaryScope,
+        status: "processing",
+        $or: [
+          { processingLeaseUntil: { $lte: now } },
+          { processingLeaseUntil: null },
+          { processingLeaseUntil: { $exists: false } },
+        ],
+      }),
+      Commentary.findOne({ ...commentaryScope, status: "pending" })
+        .select("createdAt")
+        .sort({ createdAt: 1 })
+        .lean(),
+      Commentary.aggregate([
+        { $match: commentaryScope },
+        {
+          $group: {
+            _id: null,
+            retryCountTotal: { $sum: retryCountValue },
+            retriedJobsCount: {
+              $sum: { $cond: [{ $gt: [retryCountValue, 0] }, 1, 0] },
+            },
+            maxRetryCount: { $max: retryCountValue },
+          },
+        },
+      ]),
+      Commentary.aggregate([
+        { $match: commentaryScope },
+        {
+          $group: {
+            _id: {
+              source: "$source",
+              status: "$status",
+              isFallback: "$isFallback",
+              credentialLabel: "$credentialLabel",
+            },
+            count: { $sum: 1 },
+          },
+        },
+      ]),
+      Ball.aggregate([
+        { $match: ballScope },
+        {
+          $lookup: {
+            from: Commentary.collection.name,
+            let: {
+              matchId: "$matchId",
+              cycleNumber: { $ifNull: ["$cycleNumber", 1] },
+              innings: "$innings",
+              seq: "$seq",
+            },
+            pipeline: [
+              {
+                $match: {
+                  $expr: {
+                    $and: [
+                      { $eq: ["$matchId", "$$matchId"] },
+                      { $eq: [{ $ifNull: ["$cycleNumber", 1] }, "$$cycleNumber"] },
+                      { $eq: ["$innings", "$$innings"] },
+                      { $eq: ["$seq", "$$seq"] },
+                    ],
+                  },
+                },
+              },
+              { $limit: 1 },
+              { $project: { _id: 1 } },
+            ],
+            as: "commentaryRows",
+          },
+        },
+        { $match: { commentaryRows: { $eq: [] } } },
+        { $count: "count" },
+      ]),
+      getBackfillProgress(),
+    ]);
+
+    let primaryAICount = 0;
+    let fallbackProviderAICount = 0;
+    let ruleBasedFallbackCount = 0;
+    for (const row of sourceRows) {
+      if (row._id.source === "primary_ai") primaryAICount += row.count;
+      else if (row._id.source === "fallback_provider_ai") fallbackProviderAICount += row.count;
+      else if (
+        row._id.source === "rule_based" ||
+        row._id.isFallback === true
+      ) ruleBasedFallbackCount += row.count;
+      else if (row._id.status === "completed") {
+        if (row._id.credentialLabel === "Commentary Fallback") fallbackProviderAICount += row.count;
+        else primaryAICount += row.count;
+      }
+    }
+    const retryStats = retryAggregate[0] || {
+      retryCountTotal: 0,
+      retriedJobsCount: 0,
+      maxRetryCount: 0,
+    };
+    const aiGeneratedCount = primaryAICount + fallbackProviderAICount;
+    const providerMetrics = activeClient.getPublicMetrics?.() || { providers: [] };
+    return {
+      totalBalls,
+      totalCommentaryRecords,
+      primaryAICount,
+      fallbackProviderAICount,
+      ruleBasedFallbackCount,
+      missingCommentaryCount: missingRows[0]?.count || 0,
+      pendingJobs,
+      processingJobs,
+      failedJobs,
+      expiredProcessingLeases,
+      retryCounts: {
+        retryCountTotal: retryStats.retryCountTotal,
+        retriedJobsCount: retryStats.retriedJobsCount,
+        maxRetryCount: retryStats.maxRetryCount,
+      },
+      oldestPendingJobAgeMs: oldestPending?.createdAt
+        ? Math.max(0, Date.now() - new Date(oldestPending.createdAt).getTime())
+        : null,
+      activeProviderCooldowns: (providerMetrics.providers || []).filter(
+        (provider) => provider.cooldownRemainingMs > 0,
+      ),
+      providerMetrics,
+      backfillProgress,
+      successfulAIGenerationRate: totalBalls
+        ? Number(((aiGeneratedCount / totalBalls) * 100).toFixed(2))
+        : 0,
+      activeCount: activeCount + processingJobs,
+      queuedCount: pendingJobs,
+      lastLatencyMs,
+      maxAttempts,
+      shuttingDown,
+    };
   }
 
   async function waitForIdle(timeoutMs = 5000) {
     const deadline = Date.now() + timeoutMs;
-    while (
-      (activeCount > 0 ||
-        fallbackActiveCount > 0 ||
-        queue.length > 0 ||
-        retryTimers.size > 0 ||
-        paceTimer !== null) &&
-      Date.now() < deadline
-    ) {
-      await new Promise((resolve) => setTimeout(resolve, 20));
+    while (Date.now() < deadline) {
+      const active = await Commentary.countDocuments({
+        status: "processing",
+        ...(matchIdScope ? { matchId: matchIdScope } : {}),
+      });
+      const eligible = await Commentary.countDocuments({
+        status: "pending",
+        attempts: { $lt: maxAttempts },
+        $or: [{ nextRetryAt: null }, { nextRetryAt: { $lte: new Date() } }],
+        ...(matchIdScope ? { matchId: matchIdScope } : {}),
+      });
+      if (activeCount === 0 && active === 0 && eligible === 0 && !backfilling) return;
+      await new Promise((resolve) => setTimeout(resolve, 25));
     }
   }
 
   async function shutdown(timeoutMs = 3000) {
     shuttingDown = true;
-    if (paceTimer) {
-      clearTimeout(paceTimer);
-      paceTimer = null;
-    }
-    for (const timer of retryTimers) {
-      clearTimeout(timer);
-    }
-    retryTimers.clear();
-    queue.length = 0;
-
+    started = false;
+    if (pumpTimer) clearTimeout(pumpTimer);
+    if (backfillTimer) clearTimeout(backfillTimer);
+    pumpTimer = null;
+    backfillTimer = null;
+    pumpScheduledAt = null;
+    backfillScheduledAt = null;
+    pumpScheduled = false;
+    backfillScheduled = false;
     const deadline = Date.now() + timeoutMs;
-    while ((activeCount > 0 || fallbackActiveCount > 0) && Date.now() < deadline) {
+    while (activeCount > 0 && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
-    trackedKeys.clear();
-    finalizedKeys.clear();
-  }
-
-  function getStats() {
-    return {
-      activeCount: activeCount + fallbackActiveCount,
-      queuedCount: queue.length,
-      trackedCount: trackedKeys.size,
-      retryScheduledCount: retryTimers.size,
-      lastLatencyMs,
-      dailyRequestBudget: activeClient.getMetrics?.().dailyRequestBudget ?? null,
-      dailyRequestsUsed: activeClient.getMetrics?.().dailyRequestsUsed ?? null,
-      dailyRequestsRemaining: activeClient.getMetrics?.().dailyRequestsRemaining ?? null,
-      commentaryQuota: activeClient.getCommentaryQuotaStatus?.() ?? null,
-      shuttingDown,
-    };
   }
 
   return {
     enqueueBall,
     getStats,
+    start,
     shutdown,
     waitForIdle,
+    recoverExpiredProcessingJobs,
+    runBackfillBatch,
+    startBackfill,
+    pauseBackfill,
+    resumeBackfill,
+    retryFailedJobs,
   };
 }
 
@@ -600,7 +1235,6 @@ async function getCommentaryByMatch(
     .sort({ seq: sortDirection })
     .limit(limit)
     .lean();
-
   return rows.map(formatCommentaryDTO);
 }
 
@@ -610,40 +1244,41 @@ async function getCommentaryStatsByMatch(matchId) {
     {
       $group: {
         _id: {
+          source: "$source",
           status: "$status",
-          isFallback: { $eq: ["$isFallback", true] },
+          isFallback: "$isFallback",
           credentialLabel: "$credentialLabel",
         },
         count: { $sum: 1 },
       },
     },
   ]);
-
   let completedCount = 0;
   let primaryCount = 0;
   let fallbackCount = 0;
   let ruleBasedCount = 0;
-
   for (const row of rows) {
-    const c = row.count || 0;
-    if (row._id.status === "completed" && !row._id.isFallback) {
-      completedCount += c;
-      if (row._id.credentialLabel === "Commentary Fallback") {
-        fallbackCount += c;
-      } else {
-        primaryCount += c;
-      }
-    } else if (row._id.isFallback) {
-      ruleBasedCount += c;
+    if (row._id.source === "primary_ai" && row._id.status === "completed") {
+      completedCount += row.count;
+      primaryCount += row.count;
+    } else if (
+      row._id.source === "fallback_provider_ai" &&
+      row._id.status === "completed"
+    ) {
+      completedCount += row.count;
+      fallbackCount += row.count;
+    } else if (
+      row._id.source === "rule_based" ||
+      row._id.isFallback === true
+    ) {
+      ruleBasedCount += row.count;
+    } else if (row._id.status === "completed") {
+      completedCount += row.count;
+      if (row._id.credentialLabel === "Commentary Fallback") fallbackCount += row.count;
+      else primaryCount += row.count;
     }
   }
-
-  return {
-    completedCount,
-    primaryCount,
-    fallbackCount,
-    ruleBasedCount,
-  };
+  return { completedCount, primaryCount, fallbackCount, ruleBasedCount };
 }
 
 const defaultCommentaryService = createCommentaryService();

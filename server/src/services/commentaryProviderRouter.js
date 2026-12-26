@@ -164,15 +164,24 @@ function createCommentaryProviderRouter({
     return Promise.resolve();
   }
 
-  async function generateText({ systemInstruction, prompt } = {}) {
+  async function generateText({ systemInstruction, prompt, jsonMode = true } = {}) {
     if (!aiEnabled()) {
       return { ok: false, errorCode: "ai_disabled", retryable: false, provider: null, attempts: [] };
     }
+    await restore();
     const attempts = [];
     for (const id of resolveProviderOrder(order)) {
       const decision = gate(id);
       if (!decision.usable) {
-        attempts.push({ provider: id, errorCode: decision.reason, skipped: true });
+        attempts.push({
+          provider: id,
+          errorCode: decision.reason,
+          skipped: true,
+          retryAfterMs:
+            decision.reason === "cooldown"
+              ? Math.max(0, state[id].cooldownUntil - now())
+              : 0,
+        });
         continue;
       }
       state[id].requestsMade += 1;
@@ -183,6 +192,7 @@ function createCommentaryProviderRouter({
           prompt,
           temperature: 0.3,
           maxOutputTokens: 700,
+          jsonMode,
         });
       } catch (error) {
         result = { ok: false, errorCode: "network_error", retryable: true };
@@ -208,14 +218,30 @@ function createCommentaryProviderRouter({
       if (failure.quotaCategory === "daily_quota" && failure.errorCode === "rate_limited") {
         failure.errorCode = "daily_quota_exhausted";
       }
-      attempts.push({ provider: id, errorCode: failure.errorCode || "ai_error", skipped: false });
+      attempts.push({
+        provider: id,
+        errorCode: failure.errorCode || "ai_error",
+        skipped: false,
+        retryable: Boolean(failure.retryable),
+        retryAfterMs: Number(failure.retryAfterMs) || 0,
+        statusCode: failure.statusCode || null,
+      });
       await applyFailure(id, failure);
     }
+    const cooldownMs = getPublicMetrics().providers.reduce(
+      (largest, provider) => Math.max(largest, provider.cooldownRemainingMs),
+      0,
+    );
     return {
       ok: false,
       provider: null,
       errorCode: "all_providers_unavailable",
-      retryable: false,
+      retryable: attempts.every((attempt) => attempt.skipped) ||
+        attempts.some((attempt) => attempt.retryable),
+      retryAfterMs: Math.max(
+        cooldownMs,
+        ...attempts.map((attempt) => Number(attempt.retryAfterMs) || 0),
+      ),
       attempts,
     };
   }

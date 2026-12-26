@@ -200,11 +200,13 @@ test("Task 7: Continuous T20 Cycles, Sequence Continuity, Predictions, Replay & 
       eventPublisher: () => {},
       minIntervalMs: 0,
       maxConcurrency: 2,
+      matchIdScope: matchId,
     });
+    await commentarySvc.start({ recover: false });
 
     // Cycle 1 ball 1 (4 runs) + 5 singles = 9 runs (target = 10)
     const c1 = await generateAndPersistNextBall(matchId, () => runOutcome(4));
-    commentarySvc.enqueueBall({ ball: c1.ball, match: c1.match });
+    await commentarySvc.enqueueBall({ ball: c1.ball, match: c1.match });
     for (let i = 0; i < 5; i++) {
       await generateAndPersistNextBall(matchId, () => runOutcome(1));
     }
@@ -216,7 +218,7 @@ test("Task 7: Continuous T20 Cycles, Sequence Continuity, Predictions, Replay & 
     const c2 = await generateAndPersistNextBall(matchId, () => runOutcome(6));
     assert.equal(c2.ball.cycleNumber, 2);
     assert.equal(c2.ball.seq, 10);
-    commentarySvc.enqueueBall({ ball: c2.ball, match: c2.match });
+    await commentarySvc.enqueueBall({ ball: c2.ball, match: c2.match });
     await commentarySvc.waitForIdle(2000);
     await commentarySvc.shutdown();
 
@@ -472,10 +474,12 @@ test("Task 7: Continuous T20 Cycles, Sequence Continuity, Predictions, Replay & 
       eventPublisher: () => {},
       minIntervalMs: 0,
       maxAttempts: 1,
+      matchIdScope: matchId,
     });
+    await failingCommentary.start({ recover: false });
 
     sim.setOnBallPersisted(({ ball, match }) => {
-      failingCommentary.enqueueBall({ ball, match });
+      return failingCommentary.enqueueBall({ ball, match });
     });
 
     const seqs = [];
@@ -495,7 +499,7 @@ test("Task 7: Continuous T20 Cycles, Sequence Continuity, Predictions, Replay & 
 
     const failedDocs = await Commentary.countDocuments({
       matchId,
-      status: "failed",
+      status: "pending",
       errorCode: "rate_limited",
     });
     assert.equal(failedDocs, 9);

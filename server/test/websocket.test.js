@@ -270,6 +270,112 @@ test("WebSocket validation, live broadcast, isolation, and simulator safety", as
     });
     assert.equal(res.ball.seq, 2);
   });
+
+  await t.test("50 clients receive only new live balls in order and reconnect replay precedes live delivery", async () => {
+    const latest = await Ball.findOne({ matchId: matchA }).sort({ seq: -1 }).select("seq").lean();
+    const clients = Array.from(
+      { length: 50 },
+      () => openClient(`${ctx.baseWsUrl}?matchId=${matchA}&since=${latest.seq}`),
+    );
+    const testSim = new MatchSimulatorService();
+    testSim.setOnBallPersisted(({ ball, match }) => {
+      ctx.wsService.publishBall(ball, match);
+    });
+
+    try {
+      await Promise.all(clients.map((client) => client.opened));
+      await waitForCondition(() => ctx.wsService.getClientCount(matchA) === 50);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.deepEqual(clients.map((client) => client.messages.length), Array(50).fill(0));
+
+      const expectedLiveSeqs = [];
+      const broadcastLatenciesMs = [];
+      for (let index = 0; index < 3; index += 1) {
+        const result = await testSim.step(matchA, {
+          outcomeGenerator: () => ({
+            runs: index + 1,
+            extras: 0,
+            extraType: "none",
+            wicket: false,
+          }),
+        });
+        expectedLiveSeqs.push(result.ball.seq);
+        await waitForCondition(() =>
+          clients.every((client) => client.messages.length === expectedLiveSeqs.length),
+        );
+        for (const client of clients) {
+          const event = client.messages[client.messages.length - 1];
+          assert.equal(event.type, "ball");
+          assert.equal(event.seq, result.ball.seq);
+          broadcastLatenciesMs.push(Date.now() - Date.parse(event.timestamp));
+        }
+      }
+
+      for (const client of clients) {
+        const sequences = client.messages.map((event) => event.seq);
+        assert.deepEqual(sequences, expectedLiveSeqs);
+        assert.equal(new Set(sequences).size, sequences.length);
+      }
+      assert.ok(Math.max(...broadcastLatenciesMs) < 1000);
+
+      const lastLiveSeq = expectedLiveSeqs[expectedLiveSeqs.length - 1];
+      const reconnectClient = openClient(
+        `${ctx.baseWsUrl}?matchId=${matchA}&since=${lastLiveSeq}`,
+      );
+      await reconnectClient.opened;
+      await waitForCondition(() => ctx.wsService.getClientCount(matchA) === 51);
+
+      const firstReconnectBall = await testSim.step(matchA, {
+        outcomeGenerator: () => ({
+          runs: 1,
+          extras: 0,
+          extraType: "none",
+          wicket: false,
+        }),
+      });
+      await waitForCondition(() => reconnectClient.messages.length === 1);
+      assert.equal(reconnectClient.messages[0].seq, firstReconnectBall.ball.seq);
+      await closeClientGracefully(reconnectClient);
+
+      const missedBall = await testSim.step(matchA, {
+        outcomeGenerator: () => ({
+          runs: 2,
+          extras: 0,
+          extraType: "none",
+          wicket: false,
+        }),
+      });
+      const replayThenLive = openClient(
+        `${ctx.baseWsUrl}?matchId=${matchA}&since=${firstReconnectBall.ball.seq}`,
+      );
+      await replayThenLive.opened;
+      await waitForCondition(() => ctx.wsService.getClientCount(matchA) === 51);
+      await waitForCondition(() => replayThenLive.messages.length === 1);
+      assert.equal(replayThenLive.messages[0].seq, missedBall.ball.seq);
+      assert.equal(replayThenLive.messages[0].matchSnapshot, undefined);
+
+      const subsequentLiveBall = await testSim.step(matchA, {
+        outcomeGenerator: () => ({
+          runs: 3,
+          extras: 0,
+          extraType: "none",
+          wicket: false,
+        }),
+      });
+      await waitForCondition(() => replayThenLive.messages.length === 2);
+      assert.deepEqual(
+        replayThenLive.messages.map((event) => event.seq),
+        [missedBall.ball.seq, subsequentLiveBall.ball.seq],
+      );
+      assert.ok(replayThenLive.messages[1].matchSnapshot);
+      assert.equal(new Set(replayThenLive.messages.map((event) => event.seq)).size, 2);
+      await closeClientGracefully(replayThenLive);
+    } finally {
+      await Promise.all(clients.map(closeClientGracefully));
+      testSim.stopAll();
+      testSim.setOnBallPersisted(null);
+    }
+  });
 });
 
 test("MongoDB replay, empty replay, ahead since, and server restart persistence", async () => {

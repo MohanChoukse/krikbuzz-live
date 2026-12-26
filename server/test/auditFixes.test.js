@@ -119,10 +119,12 @@ test("Audit fixes: Ask Match freshness/cache invalidation, Commentary no-stuck, 
     enableRuleBasedFallback: true,
     maxAttempts: 1,
     minIntervalMs: 0,
+    matchIdScope: matchId,
     logger: { error() {} },
   });
+  await commSvc.start({ recover: false });
   const latestBall = await Ball.findOne({ matchId, seq: 2 }).lean();
-  commSvc.enqueueBall({
+  await commSvc.enqueueBall({
     ball: { ...latestBall, id: latestBall._id.toString() },
     match: { battingTeam: "India", score: 10, wickets: 0, currentOver: "0.2" },
   });

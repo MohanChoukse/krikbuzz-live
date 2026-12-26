@@ -221,7 +221,7 @@ function createAIController({
   async function getAdminAIMetrics(_req, res) {
     const commentaryStats =
       commentaryService && typeof commentaryService.getStats === "function"
-        ? commentaryService.getStats()
+        ? await commentaryService.getStats()
         : { queuedCount: 0 };
     const diagnostics = diagnosticsProvider({
       extraQueueSizes: {
@@ -230,12 +230,92 @@ function createAIController({
     });
     return res.json({
       success: true,
+      commentary: commentaryStats,
       ...diagnostics,
     });
   }
 
+  async function controlCommentaryBackfill(req, res) {
+    const { action, matchId, batchSize, maxBalls } = req.body || {};
+    if (typeof matchId !== "string" || !isValidMatchId(matchId)) {
+      return res.status(400).json({
+        success: false,
+        message: "A valid matchId is required.",
+      });
+    }
+
+    try {
+      let result;
+      if (action === "start") {
+        const safeMaxBalls = maxBalls === undefined ? 100 : Number(maxBalls);
+        const safeBatchSize = batchSize === undefined ? 20 : Number(batchSize);
+        if (
+          !Number.isInteger(safeMaxBalls) ||
+          safeMaxBalls < 1 ||
+          safeMaxBalls > 1000 ||
+          !Number.isInteger(safeBatchSize) ||
+          safeBatchSize < 1 ||
+          safeBatchSize > 50
+        ) {
+          return res.status(400).json({
+            success: false,
+            message: "maxBalls must be 1-1000 and batchSize must be 1-50.",
+          });
+        }
+        result = await commentaryService.startBackfill({
+          matchId,
+          maxBalls: safeMaxBalls,
+          batchSize: safeBatchSize,
+        });
+      } else if (action === "pause") {
+        result = await commentaryService.pauseBackfill(matchId);
+      } else if (action === "resume") {
+        const safeMaxBalls = maxBalls === undefined ? 100 : Number(maxBalls);
+        const safeBatchSize = batchSize === undefined ? undefined : Number(batchSize);
+        if (
+          !Number.isInteger(safeMaxBalls) ||
+          safeMaxBalls < 1 ||
+          safeMaxBalls > 1000 ||
+          (safeBatchSize !== undefined &&
+            (!Number.isInteger(safeBatchSize) || safeBatchSize < 1 || safeBatchSize > 50))
+        ) {
+          return res.status(400).json({
+            success: false,
+            message: "maxBalls must be 1-1000 and batchSize must be 1-50.",
+          });
+        }
+        result = await commentaryService.resumeBackfill({
+          matchId,
+          maxBalls: safeMaxBalls,
+          ...(safeBatchSize === undefined ? {} : { batchSize: safeBatchSize }),
+        });
+      } else if (action === "retry-failed") {
+        result = await commentaryService.retryFailedJobs({ matchId });
+      } else {
+        return res.status(400).json({
+          success: false,
+          message: "action must be start, pause, resume, or retry-failed.",
+        });
+      }
+
+      if (!result) {
+        return res.status(409).json({
+          success: false,
+          message: "No matching backfill state is available for that action.",
+        });
+      }
+      return res.json({ success: true, result });
+    } catch (error) {
+      if (error instanceof TypeError) {
+        return res.status(400).json({ success: false, message: error.message });
+      }
+      throw error;
+    }
+  }
+
   return {
     askMatch,
+    controlCommentaryBackfill,
     generateSummary,
     getAdminAIMetrics,
     getCommentary,

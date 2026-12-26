@@ -118,8 +118,10 @@ test("fallback persistence, WS credentialLabel, stats separation, stuck-processi
     enableRuleBasedFallback: true,
     maxAttempts: 1,
     minIntervalMs: 0,
+    matchIdScope: matchId,
     logger: { error() {} },
   });
+  await service.start({ recover: false });
 
   const sim = new MatchSimulatorService();
   sim.setOnBallPersisted(({ ball, match }) => service.enqueueBall({ ball, match }));

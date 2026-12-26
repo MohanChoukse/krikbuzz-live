@@ -30,6 +30,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
+  useEffect(() => {
+    const handleUnauthorized = () => setUser(null)
+    window.addEventListener('krikbuzz:unauthorized', handleUnauthorized)
+    return () => window.removeEventListener('krikbuzz:unauthorized', handleUnauthorized)
+  }, [])
+
   const value = useMemo<AuthContextValue>(
     () => ({
       user,

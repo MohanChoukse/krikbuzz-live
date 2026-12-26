@@ -311,6 +311,7 @@ export function parseAuxiliaryEventMessage(
     isPositiveInt(msg.ball) &&
     msg.ball <= 6 &&
     typeof msg.text === 'string' &&
+      (msg.fallbackText === undefined || typeof msg.fallbackText === 'string') &&
     (msg.status === 'pending' ||
       msg.status === 'processing' ||
       msg.status === 'completed' ||
@@ -330,6 +331,11 @@ export function parseAuxiliaryEventMessage(
         : {}),
       ...(typeof msg.isFallback === 'boolean'
         ? { isFallback: msg.isFallback }
+        : {}),
+      ...(msg.source === 'primary_ai' ||
+      msg.source === 'fallback_provider_ai' ||
+      msg.source === 'rule_based'
+        ? { source: msg.source }
         : {}),
       ...(typeof msg.credentialLabel === 'string'
         ? { credentialLabel: msg.credentialLabel }

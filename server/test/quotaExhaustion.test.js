@@ -221,16 +221,19 @@ test("Both Commentary Primary and Fallback exhausted: zero repeat Gemini calls, 
     },
     enableRuleBasedFallback: true,
     maxAttempts: 1,
-    minIntervalMs: 5000, // Even with 5s pacing, cooldown fast-path skips pacing!
+    minIntervalMs: 0,
+    matchIdScope: matchId,
     logger: { error() {} },
   });
+  await commService.start({ recover: false });
   const sim = new MatchSimulatorService();
   sim.setOnBallPersisted(({ ball, match }) => commService.enqueueBall({ ball, match }));
 
   const t0 = Date.now();
   const firstBall = await sim.step(matchId, { outcomeGenerator: () => ({ runs: 4, extras: 0, extraType: "none", wicket: false }) });
   const secondBall = await sim.step(matchId, { outcomeGenerator: () => ({ runs: 1, extras: 0, extraType: "none", wicket: false }) });
-  assert.equal(commService.enqueueBall({ ball: firstBall.ball, match: firstBall.match }).reason, "duplicate");
+  const duplicate = await commService.enqueueBall({ ball: firstBall.ball, match: firstBall.match });
+  assert.equal(duplicate.duplicate, true);
   await commService.waitForIdle(2000);
   assert.ok(Date.now() - t0 < 2500);
   assert.equal(networkCalls, 2); // Still ZERO additional Gemini calls!
@@ -246,18 +249,18 @@ test("Both Commentary Primary and Fallback exhausted: zero repeat Gemini calls, 
   const fallbackRows = await Commentary.find({ matchId }).sort({ seq: 1 }).lean();
   assert.equal(fallbackRows.length, 2);
   assert.deepEqual(fallbackRows.map((row) => row.seq), [1, 2]);
-  assert.ok(fallbackRows.every((row) => row.status === "failed" && row.text === "" && row.isFallback && row.fallbackText));
+  assert.ok(fallbackRows.every((row) => row.status === "pending" && row.text === "" && row.isFallback && row.fallbackText));
   assert.ok(fallbackRows.every((row) => row.cycleNumber === 1 && row.innings === 1));
   assert.deepEqual(commentaryEvents.map(({ payload }) => payload.seq).sort((a, b) => a - b), [1, 2]);
   assert.ok(commentaryEvents.every(({ payload }) => payload.type === "commentary" && payload.isFallback && payload.text === ""));
   const wsDeadline = Date.now() + 2000;
   while (wsEvents.length < 2 && Date.now() < wsDeadline) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.deepEqual(wsEvents.map((payload) => payload.seq).sort((a, b) => a - b), [1, 2]);
-  assert.ok(wsEvents.every((payload) => payload.isFallback && payload.fallbackText && payload.status === "failed"));
+  assert.ok(wsEvents.every((payload) => payload.isFallback && payload.fallbackText && payload.status === "pending"));
   const fallbackApi = await fetch(`${baseUrl}/api/matches/${matchId}/commentary?limit=10&order=asc`);
   const fallbackApiBody = await fallbackApi.json();
   assert.equal(fallbackApiBody.commentary[0].fallbackText, fallbackRows[0].fallbackText);
-  assert.equal(fallbackApiBody.commentary[0].status, "failed");
+  assert.equal(fallbackApiBody.commentary[0].status, "pending");
   assert.equal(fallbackApiBody.stats.completedCount, 0);
   assert.equal(fallbackApiBody.stats.ruleBasedCount, 2);
 

@@ -14,6 +14,9 @@ const { scoreCompletedOver } = require("./services/predictionService");
 const simulatorService = require("./services/simulatorService");
 const websocketService = require("./services/websocketService");
 const { restorePersistedQuotaCooldowns } = require("./services/geminiQuotaPersistence");
+const {
+  restoreCommentaryProviderCooldowns,
+} = require("./services/commentaryProviderRouter");
 
 const port = process.env.PORT || 5000;
 
@@ -22,15 +25,18 @@ async function startServer() {
     await connectDB();
     const restoredQuotaCooldowns = await restorePersistedQuotaCooldowns();
     console.log(`[GeminiQuota] Restored ${restoredQuotaCooldowns} active credential cooldown(s).`);
+    const restoredCommentaryCooldowns = await restoreCommentaryProviderCooldowns();
+    console.log(`[CommentaryRouter] Restored ${restoredCommentaryCooldowns} provider cooldown(s).`);
     await ensurePredictionCycleIndex();
     await bootstrapAdminFromEnv().catch((error) => {
       console.error("[AdminBootstrap] Startup check failed:", error?.name || "Error");
     });
     await ensureDemoMatch();
+    await commentaryService.start();
 
     const server = http.createServer(app);
     websocketService.attach(server);
-    simulatorService.setOnBallPersisted(({ ball, match, cycleStarted }) => {
+    simulatorService.setOnBallPersisted(async ({ ball, match, cycleStarted }) => {
       // Broadcast ball event immediately; never wait for AI commentary.
       websocketService.publishBall(ball, match);
 
@@ -46,8 +52,8 @@ async function startServer() {
         });
       }
 
-      // Enqueue AI commentary asynchronously (non-blocking, bounded concurrency).
-      commentaryService.enqueueBall({ ball, match });
+      // Persist the job after publishing the ball; provider work stays asynchronous.
+      await commentaryService.enqueueBall({ ball, match });
 
       // Generate milestone summaries asynchronously ONLY at innings/match milestones.
       if (cycleStarted && cycleStarted.previousCycleNumber) {

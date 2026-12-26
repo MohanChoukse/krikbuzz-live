@@ -38,7 +38,9 @@ a {
 
 button:focus-visible,
 a:focus-visible,
-input:focus-visible {
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
   outline: 3px solid rgba(198, 246, 78, 0.9);
   outline-offset: 3px;
 }

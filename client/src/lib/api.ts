@@ -35,6 +35,9 @@ export async function apiRequest<T>(
   } | null
 
   if (!response.ok) {
+    if (response.status === 401 && typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('krikbuzz:unauthorized'))
+    }
     throw new ApiError(
       body?.message || 'The request could not be completed.',
       response.status,

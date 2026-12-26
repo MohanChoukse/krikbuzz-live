@@ -95,12 +95,14 @@ test("AI commentary queue: non-blocking, deduped, bounded retries, WS isolation,
       },
       eventPublisher: (id, payload) => events.push({ id, payload }),
       retryDelaysMs: [10, 20],
+      matchIdScope: matchId,
       logger: { error: () => {} },
     });
+    await service.start({ recover: false });
 
     const sim = new MatchSimulatorService();
     sim.setOnBallPersisted(({ ball, match }) => {
-      service.enqueueBall({ ball, match });
+      return service.enqueueBall({ ball, match });
     });
 
     const startedAt = Date.now();
@@ -119,9 +121,9 @@ test("AI commentary queue: non-blocking, deduped, bounded retries, WS isolation,
     assert.equal(stepResult.ball.seq, 1);
 
     // Duplicate enqueue for the same ball is ignored.
-    const dup = service.enqueueBall({ ball: stepResult.ball, match: stepResult.match });
-    assert.equal(dup.queued, false);
-    assert.equal(dup.reason, "duplicate");
+    const dup = await service.enqueueBall({ ball: stepResult.ball, match: stepResult.match });
+    assert.equal(dup.queued, true);
+    assert.equal(dup.duplicate, true);
 
     // Release Gemini and wait for async worker to persist & broadcast.
     geminiGate.resolve();
@@ -177,8 +179,10 @@ test("AI commentary queue: non-blocking, deduped, bounded retries, WS isolation,
       minIntervalMs: 0,
       jitterMs: 0,
       retryDelaysMs: [15, 25],
+      matchIdScope: matchId,
       logger: { error: () => {} },
     });
+    await service.start({ recover: false });
 
     const b2 = await generateAndPersistNextBall(matchId, () => ({
       runs: 0,
@@ -193,8 +197,8 @@ test("AI commentary queue: non-blocking, deduped, bounded retries, WS isolation,
       wicket: false,
     }));
 
-    service.enqueueBall({ ball: b2.ball, match: b2.match });
-    service.enqueueBall({ ball: b3.ball, match: b3.match });
+    await service.enqueueBall({ ball: b2.ball, match: b2.match });
+    await service.enqueueBall({ ball: b3.ball, match: b3.match });
     await service.waitForIdle();
 
     assert.equal(ball2Attempts, 2); // Bounded to maxAttempts = 2
@@ -235,17 +239,19 @@ test("AI commentary queue: non-blocking, deduped, bounded retries, WS isolation,
       },
       eventPublisher: (id, payload) => events.push({ id, payload }),
       minIntervalMs: 0,
+      matchIdScope: matchId,
       logger: { error: () => {} },
     });
+    await service.start({ recover: false });
 
     const longWaitBall = await generateAndPersistNextBall(matchId, () => ({
       runs: 0, extras: 0, extraType: "none", wicket: false,
     }));
-    service.enqueueBall({ ball: longWaitBall.ball, match: longWaitBall.match });
+    await service.enqueueBall({ ball: longWaitBall.ball, match: longWaitBall.match });
     await service.waitForIdle();
     const longWaitDoc = await Commentary.findOne({ matchId, seq: longWaitBall.ball.seq }).lean();
     assert.equal(calls, 1);
-    assert.equal(longWaitDoc.status, "failed");
+    assert.equal(longWaitDoc.status, "pending");
     assert.equal(longWaitDoc.isFallback, true);
     assert.match(longWaitDoc.fallbackText, /^\[Rule-based\]/);
     assert.equal(longWaitDoc.text, "");
@@ -254,17 +260,25 @@ test("AI commentary queue: non-blocking, deduped, bounded retries, WS isolation,
       runs: 1, extras: 0, extraType: "none", wicket: false,
     }));
     const noQueueClient = createCommentaryService({
-      geminiClient: { generateText: async () => assert.fail("backpressure must not call Gemini") },
-      maxBacklog: 0,
+      geminiClient: {
+        generateText: async () => ({
+          ok: true,
+          provider: "gemini",
+          text: "A durable job is processed when capacity is available.",
+        }),
+      },
       minIntervalMs: 0,
       eventPublisher: (id, payload) => events.push({ id, payload }),
+      matchIdScope: matchId,
       logger: { error: () => {} },
     });
-    assert.equal(noQueueClient.enqueueBall({ ball: backlogBall.ball, match: backlogBall.match }).fallback, true);
+    await noQueueClient.start({ recover: false });
+    const queued = await noQueueClient.enqueueBall({ ball: backlogBall.ball, match: backlogBall.match });
+    assert.equal(queued.created, true);
     await noQueueClient.waitForIdle();
     const backlogDoc = await Commentary.findOne({ matchId, seq: backlogBall.ball.seq }).lean();
-    assert.equal(backlogDoc.isFallback, true);
-    assert.match(backlogDoc.fallbackText, /^\[Rule-based\]/);
+    assert.equal(backlogDoc.status, "completed");
+    assert.equal(backlogDoc.isFallback, false);
     await noQueueClient.shutdown();
     await service.shutdown();
   });
