@@ -262,6 +262,7 @@ test("Admin bootstrap (isolated mock), public signup role guard, Bearer auth, an
   assert.equal(loginRes.status, 200);
   const loginBody = await loginRes.json();
   assert.equal(loginBody.user.role, "admin");
+  assert.equal("passwordHash" in loginBody.user, false);
   assert.equal(typeof loginBody.token, "string");
   const adminCookie = loginRes.headers.getSetCookie()[0].split(";")[0];
 

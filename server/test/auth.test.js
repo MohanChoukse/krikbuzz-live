@@ -82,6 +82,7 @@ test("signup, login, current-user, and logout flow", async (t) => {
     assert.equal(body.user.name, "Test User");
     assert.equal(body.user.email, testEmail);
     assert.equal(body.user.role, "fan");
+    assert.equal("password" in body.user, false);
     assert.equal("passwordHash" in body.user, false);
     assert.equal(typeof body.token, "string");
     assert.ok(body.token.length > 20);

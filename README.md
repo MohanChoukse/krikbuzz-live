@@ -149,6 +149,14 @@ On backend restart, `matchLifecycleService.recoverLiveMatchSimulators()` automat
 - `POST /api/admin/ai/commentary/backfill` *(admin; `start`, `pause`, `resume`, or `retry-failed`)*
 - `POST /api/matches/:id/ask` *(authenticated, grounded in MongoDB stats)*
 
+### Authentication and session handling
+
+`POST /api/auth/signup` and `POST /api/auth/login` return a safe `{ token, user }` response and set the same JWT in an `HttpOnly`, `SameSite=Lax` cookie. Tokens use HS256, the server-side `JWT_SECRET`, and a seven-day expiry. Protected endpoints accept either the cookie or `Authorization: Bearer <token>`. The server loads the current user and role from MongoDB on each authenticated request, so deleting a user or changing their role takes effect without waiting for token expiry. Public signup always creates a `fan`.
+
+The browser frontend uses the cookie (`credentials: include`), keeps the user profile in React memory, and restores the session through `GET /api/auth/me`; it does not persist the JWT in local storage. The JSON token is returned for API clients as required by the API contract, so clients that retain it must treat it as a bearer secret and avoid exposing it to scripts or storing it in browser local storage.
+
+`POST /api/auth/logout` revokes each valid token presented by cookie or Bearer header before returning success and clears the cookie. MongoDB stores only a SHA-256 token digest with the token expiry; protected requests reject the digest immediately, and a TTL index later removes expired revocations. Login and signup are rate-limited. Passwords use bcrypt; public signup cannot assign roles.
+
 Commentary jobs are stored in MongoDB in the `commentaries` collection. Unique match/cycle/innings/sequence keys make enqueue idempotent, and workers atomically claim pending jobs with expiring processing leases. Startup recovers expired leases and resumes eligible jobs; provider cooldowns and retry times are persisted. Primary Gemini, fallback-provider AI, and rule-based text use distinct `source` values. Historical scans do not start automatically.
 
 An admin can start a bounded historical scan with:
@@ -167,6 +175,12 @@ Send the JSON body to `/api/admin/ai/commentary/backfill` with the authenticated
 ```powershell
 cd server
 npm test
+```
+
+Run backend integration tests only against a disposable MongoDB database; they create and remove their uniquely identified test fixtures. Focused auth/RBAC tests can be run from `server/` with:
+
+```powershell
+node --test test/auth.test.js test/adminBootstrap.test.js
 ```
 
 ```powershell

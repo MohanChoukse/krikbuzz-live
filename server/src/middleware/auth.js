@@ -100,10 +100,10 @@ async function authenticateToken(req, res, next) {
   if (revokedToken) {
     return res
       .status(401)
-    .json({
-      success: false,
-      message: "Your session has been revoked. Please sign in again.",
-    });
+      .json({
+        success: false,
+        message: "Your session has been revoked. Please sign in again.",
+      });
   }
 
   const user = await User.findById(payload.sub).select("name email role");
