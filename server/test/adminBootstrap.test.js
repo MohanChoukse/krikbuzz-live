@@ -8,8 +8,10 @@ const mongoose = require("mongoose");
 const app = require("../src/app");
 const connectDB = require("../src/config/db");
 const CommentaryBackfillState = require("../src/models/CommentaryBackfillState");
+const Match = require("../src/models/Match");
 const User = require("../src/models/User");
 const { bootstrapAdminFromEnv } = require("../src/services/adminBootstrapService");
+const { DEMO_MATCH_TEMPLATE } = require("../src/services/matchService");
 
 function createInMemoryUserModel(initialUsers = []) {
   const users = [...initialUsers];
@@ -47,6 +49,7 @@ test("Admin bootstrap (isolated mock), public signup role guard, Bearer auth, an
 
   const createdEmails = [];
   const createdBackfillMatchIds = [];
+  const createdMatchIds = [];
   const logs = [];
   const captureLogger = {
     log: (...args) => logs.push(args.join(" ")),
@@ -68,6 +71,9 @@ test("Admin bootstrap (isolated mock), public signup role guard, Bearer auth, an
         matchId: { $in: createdBackfillMatchIds },
       });
     }
+    if (createdMatchIds.length > 0) {
+      await Match.deleteMany({ matchId: { $in: createdMatchIds } });
+    }
     await mongoose.disconnect();
   });
 
@@ -75,8 +81,10 @@ test("Admin bootstrap (isolated mock), public signup role guard, Bearer auth, an
   const adminPassword = `AdminPass-${crypto.randomUUID().slice(0, 8)}!`;
   const fanEmail = `fan-keep-${crypto.randomUUID().slice(0, 8)}@example.com`;
   const backfillMatchId = `admin-backfill-${crypto.randomUUID().slice(0, 8)}`;
+  const simulationMatchId = `admin-sim-${crypto.randomUUID().slice(0, 8)}`;
   createdEmails.push(adminEmail, fanEmail);
   createdBackfillMatchIds.push(backfillMatchId);
+  createdMatchIds.push(simulationMatchId);
 
   // 1. Isolated bootstrap unit checks (completely independent of live MongoDB Atlas admin state)
   const mockModel = createInMemoryUserModel([
@@ -162,9 +170,24 @@ test("Admin bootstrap (isolated mock), public signup role guard, Bearer auth, an
     passwordHash: hash,
     role: "admin",
   });
+  await Match.create({
+    ...DEMO_MATCH_TEMPLATE,
+    matchId: simulationMatchId,
+    title: "Isolated Admin Auth Test Match",
+  });
 
   // Unauthenticated (401) & Fan Bearer token (403) are rejected on /api/admin/ai/metrics
   assert.equal((await fetch(`${baseUrl}/api/admin/ai/metrics`)).status, 401);
+  assert.equal(
+    (
+      await fetch(`${baseUrl}/api/matches/${simulationMatchId}/simulate`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "status" }),
+      })
+    ).status,
+    401,
+  );
   assert.equal(
     (
       await fetch(`${baseUrl}/api/admin/ai/metrics`, {
@@ -189,6 +212,19 @@ test("Admin bootstrap (isolated mock), public signup role guard, Bearer auth, an
   assert.equal(
     (
       await fetch(`${baseUrl}/api/matches/${backfillMatchId}/simulate`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${fanBody.token}`,
+        },
+        body: JSON.stringify({ action: "status" }),
+      })
+    ).status,
+    403,
+  );
+  assert.equal(
+    (
+      await fetch(`${baseUrl}/api/matches/${simulationMatchId}/simulate`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -244,6 +280,20 @@ test("Admin bootstrap (isolated mock), public signup role guard, Bearer auth, an
   assert.equal(typeof metricsBody.commentary.totalBalls, "number");
   assert.equal(typeof metricsBody.commentary.missingCommentaryCount, "number");
   assert.equal(Array.isArray(metricsBody.commentary.activeProviderCooldowns), true);
+
+  const simulationStatus = await fetch(
+    `${baseUrl}/api/matches/${simulationMatchId}/simulate`,
+    {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${loginBody.token}`,
+      },
+      body: JSON.stringify({ action: "status" }),
+    },
+  );
+  assert.equal(simulationStatus.status, 200);
+  assert.equal((await simulationStatus.json()).action, "status");
 
   const startBackfill = await fetch(`${baseUrl}/api/admin/ai/commentary/backfill`, {
     method: "POST",

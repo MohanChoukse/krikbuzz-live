@@ -1,16 +1,20 @@
 const bcrypt = require("bcryptjs");
 const express = require("express");
 const { rateLimit } = require("express-rate-limit");
+const RevokedToken = require("../models/RevokedToken");
 const User = require("../models/User");
 const {
   authenticateToken,
+  getRequestTokens,
   requireSameOrigin,
 } = require("../middleware/auth");
 const {
   AUTH_COOKIE_NAME,
   createAuthToken,
+  hashAuthToken,
   getAuthCookieOptions,
   TOKEN_LIFETIME_SECONDS,
+  verifyAuthToken,
 } = require("../utils/auth");
 
 const router = express.Router();
@@ -53,6 +57,35 @@ function setAuthCookie(res, userId) {
     maxAge: TOKEN_LIFETIME_SECONDS * 1000,
   });
   return token;
+}
+
+async function revokePresentedToken(token) {
+  let payload;
+  try {
+    payload = verifyAuthToken(token);
+  } catch (error) {
+    if (
+      error.name === "TokenExpiredError" ||
+      error.name === "JsonWebTokenError" ||
+      error.name === "NotBeforeError"
+    ) {
+      return;
+    }
+    throw error;
+  }
+
+  const tokenHash = hashAuthToken(token);
+  try {
+    await RevokedToken.updateOne(
+      { tokenHash },
+      { $setOnInsert: { expiresAt: new Date(payload.exp * 1000) } },
+      { upsert: true },
+    );
+  } catch (error) {
+    if (error.code !== 11000) {
+      throw error;
+    }
+  }
 }
 
 router.post("/signup", signupLimiter, requireSameOrigin, async (req, res) => {
@@ -161,8 +194,15 @@ router.get("/me", authenticateToken, (req, res) => {
   res.json({ success: true, user: req.user });
 });
 
-router.post("/logout", requireSameOrigin, (req, res) => {
-  res.clearCookie(AUTH_COOKIE_NAME, getAuthCookieOptions());
+router.post("/logout", requireSameOrigin, async (req, res) => {
+  try {
+    for (const token of getRequestTokens(req)) {
+      await revokePresentedToken(token);
+    }
+  } finally {
+    res.clearCookie(AUTH_COOKIE_NAME, getAuthCookieOptions());
+  }
+
   res.json({ success: true, message: "Logged out successfully." });
 });
 

@@ -1,3 +1,4 @@
+const crypto = require("node:crypto");
 const jwt = require("jsonwebtoken");
 
 const AUTH_COOKIE_NAME = "krikbuzz_session";
@@ -19,9 +20,31 @@ function getJwtSecret() {
 
 function createAuthToken(userId) {
   return jwt.sign({}, getJwtSecret(), {
+    algorithm: "HS256",
     subject: String(userId),
     expiresIn: TOKEN_LIFETIME_SECONDS,
   });
+}
+
+function verifyAuthToken(token) {
+  const payload = jwt.verify(token, getJwtSecret(), {
+    algorithms: ["HS256"],
+  });
+
+  if (
+    !payload ||
+    typeof payload !== "object" ||
+    typeof payload.sub !== "string" ||
+    !Number.isFinite(payload.exp)
+  ) {
+    throw new jwt.JsonWebTokenError("Invalid authentication token.");
+  }
+
+  return payload;
+}
+
+function hashAuthToken(token) {
+  return crypto.createHash("sha256").update(token, "utf8").digest("hex");
 }
 
 function getAuthCookieOptions() {
@@ -37,6 +60,8 @@ module.exports = {
   AUTH_COOKIE_NAME,
   TOKEN_LIFETIME_SECONDS,
   createAuthToken,
+  hashAuthToken,
   getAuthCookieOptions,
   getJwtSecret,
+  verifyAuthToken,
 };

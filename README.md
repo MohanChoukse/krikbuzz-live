@@ -218,3 +218,17 @@ Reference templates are provided in [server/.env.example](./server/.env.example)
 - Legacy completed matches are intentionally preserved; run fresh live tests on a newly created match ID.
 - Frontend tests currently cover the WebSocket controller logic; DOM component testing libraries (e.g., React Testing Library) are not installed.
 - Not yet deployed publicly; configure `CLIENT_URL`, `VITE_API_URL`, TLS (`wss://`), and secrets in your hosting platform before production deployment.
+
+## OSLP M1–M7 Compliance Snapshot
+
+This is an evidence snapshot, not a claim of full compliance. M1–M5 were not reassessed during this QA closure, and their prior evidence is not available here.
+
+| Milestone | Status | Evidence and remaining gaps |
+| --- | --- | --- |
+| M1 | NOT REASSESSED | No new verification evidence captured in this closure. |
+| M2 | NOT REASSESSED | No new verification evidence captured in this closure. |
+| M3 | NOT REASSESSED | No new verification evidence captured in this closure. |
+| M4 | NOT REASSESSED | No new verification evidence captured in this closure. |
+| M5 | NOT REASSESSED | No new verification evidence captured in this closure. |
+| M6 | PARTIAL | The live Match Centre displayed balls with “AI commentary was not completed” as well as distinct rule-based text. The previously reported database audit found 11,001 balls and 2,996 missing commentary records; these counts were not refreshed in this closure. |
+| M7 | PARTIAL | Keyboard, responsive, labels, and signup error-announcement checks passed on the tested pages. Actual screen-reader speech, authorized admin access, service-worker activation/offline control, and WebSocket reconnection remain unverified. No application modal was present to test focus trapping. |

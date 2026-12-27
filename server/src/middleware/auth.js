@@ -1,6 +1,10 @@
-const jwt = require("jsonwebtoken");
+const RevokedToken = require("../models/RevokedToken");
 const User = require("../models/User");
-const { AUTH_COOKIE_NAME, getJwtSecret } = require("../utils/auth");
+const {
+  AUTH_COOKIE_NAME,
+  hashAuthToken,
+  verifyAuthToken,
+} = require("../utils/auth");
 
 function getCookieValue(cookieHeader, name) {
   if (!cookieHeader) {
@@ -23,13 +27,26 @@ function getCookieValue(cookieHeader, name) {
   return null;
 }
 
-function getRequestToken(req) {
+function getRequestTokens(req) {
   const authorization = req.get("authorization");
-  if (authorization && authorization.startsWith("Bearer ")) {
-    return authorization.slice(7).trim() || null;
+  const bearerMatch = authorization?.match(/^Bearer\s+(.+)$/i);
+  const tokens = [];
+  const bearerToken = bearerMatch?.[1].trim();
+  const cookieToken = getCookieValue(req.headers.cookie, AUTH_COOKIE_NAME);
+
+  if (bearerToken) {
+    tokens.push(bearerToken);
   }
 
-  return getCookieValue(req.headers.cookie, AUTH_COOKIE_NAME);
+  if (cookieToken && !tokens.includes(cookieToken)) {
+    tokens.push(cookieToken);
+  }
+
+  return tokens;
+}
+
+function getRequestToken(req) {
+  return getRequestTokens(req)[0] || null;
 }
 
 function requireSameOrigin(req, res, next) {
@@ -56,12 +73,19 @@ async function authenticateToken(req, res, next) {
       .json({ success: false, message: "Authentication is required." });
   }
 
-  const secret = getJwtSecret();
   let payload;
 
   try {
-    payload = jwt.verify(token, secret);
+    payload = verifyAuthToken(token);
   } catch (error) {
+    if (
+      error.name !== "TokenExpiredError" &&
+      error.name !== "JsonWebTokenError" &&
+      error.name !== "NotBeforeError"
+    ) {
+      return next(error);
+    }
+
     const message =
       error.name === "TokenExpiredError"
         ? "Your session has expired. Please sign in again."
@@ -69,10 +93,17 @@ async function authenticateToken(req, res, next) {
     return res.status(401).json({ success: false, message });
   }
 
-  if (!payload || typeof payload !== "object" || typeof payload.sub !== "string") {
+  const revokedToken = await RevokedToken.exists({
+    tokenHash: hashAuthToken(token),
+    expiresAt: { $gt: new Date() },
+  });
+  if (revokedToken) {
     return res
       .status(401)
-      .json({ success: false, message: "Invalid authentication token." });
+    .json({
+      success: false,
+      message: "Your session has been revoked. Please sign in again.",
+    });
   }
 
   const user = await User.findById(payload.sub).select("name email role");
@@ -110,4 +141,9 @@ function requireRole(...allowedRoles) {
   };
 }
 
-module.exports = { authenticateToken, requireRole, requireSameOrigin };
+module.exports = {
+  authenticateToken,
+  getRequestTokens,
+  requireRole,
+  requireSameOrigin,
+};

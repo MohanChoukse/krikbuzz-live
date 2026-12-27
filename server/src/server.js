@@ -5,6 +5,7 @@ const mongoose = require("mongoose");
 const app = require("./app");
 const connectDB = require("./config/db");
 const { ensurePredictionCycleIndex } = require("./models/Prediction");
+const RevokedToken = require("./models/RevokedToken");
 const { bootstrapAdminFromEnv } = require("./services/adminBootstrapService");
 const commentaryService = require("./services/commentaryService");
 const { recoverLiveMatchSimulators } = require("./services/matchLifecycleService");
@@ -29,6 +30,7 @@ async function startServer() {
     const restoredCommentaryCooldowns = await restoreCommentaryProviderCooldowns();
     console.log(`[CommentaryRouter] Restored ${restoredCommentaryCooldowns} provider cooldown(s).`);
     await ensurePredictionCycleIndex();
+    await RevokedToken.createIndexes();
     await bootstrapAdminFromEnv().catch((error) => {
       console.error("[AdminBootstrap] Startup check failed:", error?.name || "Error");
     });
