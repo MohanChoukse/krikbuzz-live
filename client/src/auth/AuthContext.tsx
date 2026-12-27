@@ -4,7 +4,7 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import { apiRequest } from '../lib/api'
+import { apiRequest, setSessionToken } from '../lib/api'
 import { AuthContext, type AuthContextValue, type AuthResponse, type AuthUser } from './context'
 
 export function AuthProvider({ children }: { children: ReactNode }) {
@@ -15,11 +15,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     let active = true
 
     apiRequest<AuthResponse>('/auth/me')
-      .then(({ user: currentUser }) => {
-        if (active) setUser(currentUser)
+      .then(({ user: currentUser, token }) => {
+        if (active) { setSessionToken(token); setUser(currentUser) }
       })
       .catch(() => {
-        if (active) setUser(null)
+        if (active) { setSessionToken(null); setUser(null) }
       })
       .finally(() => {
         if (active) setIsLoading(false)
@@ -31,7 +31,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   useEffect(() => {
-    const handleUnauthorized = () => setUser(null)
+    const handleUnauthorized = () => { setSessionToken(null); setUser(null) }
     window.addEventListener('krikbuzz:unauthorized', handleUnauthorized)
     return () => window.removeEventListener('krikbuzz:unauthorized', handleUnauthorized)
   }, [])
@@ -45,6 +45,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           method: 'POST',
           body: JSON.stringify({ email, password }),
         })
+        setSessionToken(response.token)
         setUser(response.user)
         return response.user
       },
@@ -53,6 +54,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           method: 'POST',
           body: JSON.stringify({ name, email, password }),
         })
+        setSessionToken(response.token)
         setUser(response.user)
         return response.user
       },
@@ -62,6 +64,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             method: 'POST',
           })
         } finally {
+          setSessionToken(null)
           setUser(null)
         }
       },

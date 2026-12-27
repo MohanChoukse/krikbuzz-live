@@ -15,12 +15,18 @@ const apiBaseUrl = (
   import.meta.env?.VITE_API_URL || 'http://localhost:5000/api'
 ).replace(/\/$/, '')
 const API_TIMEOUT_MS = 20_000
+let sessionToken: string | null = null
+
+export function setSessionToken(token: string | null): void {
+  sessionToken = token
+}
 
 export async function apiRequest<T>(
   path: string,
   options: RequestInit = {},
 ): Promise<T> {
   const headers = new Headers(options.headers)
+  if (sessionToken) headers.set('Authorization', `Bearer ${sessionToken}`)
   if (options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
   }

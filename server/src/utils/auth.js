@@ -51,7 +51,8 @@ function getAuthCookieOptions() {
   return {
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
-    sameSite: "lax",
+    // Vercel and Render use different sites; browsers require None for cross-site credentials.
+    sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
     path: "/",
   };
 }
