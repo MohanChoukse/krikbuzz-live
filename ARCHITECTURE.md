@@ -1,268 +1,298 @@
-# Krikbuzz Live — Architecture & Real-Time Delivery
+# Krikbuzz Live Architecture
 
-This document describes the WebSocket delivery architecture, monotonic ball sequence guarantees, race-safe reconnection/replay algorithm, and operational safeguards implemented in Krikbuzz Live.
+## 1. System Overview
 
-## High-Level Flow
+Krikbuzz Live has a React/TypeScript/Vite frontend and a Node.js/Express backend. Express serves REST routes while the same Node HTTP server hosts a `ws` WebSocket server at `/ws`.
+
+- **React frontend:** match dashboard, public match centre, fan chat and predictions, Ask the Match, admin dashboard, PWA UI, and Web Push controls.
+- **Express API:** authentication, match and ball reads, match simulation, chat, predictions, leaderboards, AI features, notifications, and admin controls.
+- **MongoDB:** durable match, delivery, community, commentary, notification, token-revocation, AI quota, and backfill state.
+- **Real-time layer:** native browser WebSocket clients receive persisted ball events and auxiliary events.
+- **Simulator:** generates 20-over T20-style deliveries, persists them, updates match state, broadcasts balls, enqueues commentary, and triggers prediction scoring and milestone summaries.
+- **AI services:** Gemini-backed commentary, moderation, Ask the Match, and summaries; Groq/OpenRouter-compatible commentary providers are supported for commentary routing.
+
+## 2. Architecture Diagram
+
+```mermaid
+flowchart LR
+    UI[React frontend]
+    API[Express REST API]
+    AUTH[JWT and role middleware]
+    WS[WebSocket server /ws]
+    DB[(MongoDB and Mongoose)]
+    SIM[Match simulator]
+    SCORE[Scoring service]
+    PRED[Predictions and leaderboard]
+    CHAT[Chat and moderation]
+    ASK[Ask the Match]
+    COMMENTARY[Async commentary queue]
+    AI[Gemini / Groq / OpenRouter]
+    PUSH[Web Push VAPID]
+
+    UI -->|REST /api| API
+    UI -->|cookie or Bearer token| AUTH
+    AUTH --> API
+    API --> DB
+    API --> PRED
+    API --> CHAT
+    API --> ASK
+    API --> PUSH
+
+    UI <-->|matchId and since| WS
+    SIM -->|generate and persist| DB
+    SIM --> SCORE
+    SCORE --> PRED
+    SIM -->|publish after persistence| WS
+    SIM --> COMMENTARY
+    COMMENTARY --> DB
+    COMMENTARY --> AI
+    COMMENTARY --> WS
+    CHAT --> DB
+    CHAT --> AI
+    ASK --> DB
+    ASK --> AI
+```
+
+## 3. Repository Structure
 
 ```text
-SimulatorService (3s interval, serialized per match)
-        │
-        ▼
-matchService.generateAndPersistNextBall()
-  1. Calculate over/ball from scoringService
-  2. Atomically allocate seq via SequenceCounter ($inc)
-  3. Persist Ball document (unique index: { matchId, seq })
-  4. Recalculate & persist Match snapshot via scoringService
-        │
-        ▼  (ONLY after MongoDB writes succeed)
-websocketService.publishBall(ball, matchSnapshot)
-        │
-        ▼
-Standard WebSocketServer (/ws on the shared Node http.Server)
-        │
-        ▼
-React MatchCentrePage + useMatchWebSocket + MatchWebSocketController
-  - Validates event schema
-  - Deduplicates seq <= lastProcessedSeq
-  - Detects gaps (seq > lastProcessedSeq + 1) and recovers via REST replay
-  - Updates scoreboard from server-computed matchSnapshot
+krikbuzz-live/
+├── client/
+│   ├── public/                 PWA assets and service worker
+│   ├── src/
+│   │   ├── auth/               Auth context, hooks, route access
+│   │   ├── components/         Protected routes and match UI
+│   │   ├── hooks/              Match WebSocket React hook
+│   │   ├── lib/                API, WebSocket, PWA, push, AI clients
+│   │   ├── pages/              Login, signup, dashboard, match, admin
+│   │   ├── styles/             Match Centre styles
+│   │   └── types/              Shared frontend types
+│   └── test/                   Native Node frontend tests
+├── server/
+│   ├── src/
+│   │   ├── config/db.js
+│   │   ├── controllers/        Match, community, AI controllers
+│   │   ├── middleware/auth.js
+│   │   ├── models/             Mongoose collections
+│   │   ├── routes/             Auth, match, notification routes
+│   │   ├── scripts/            Initial admin seed
+│   │   ├── services/           Scoring, simulation, AI, replay, chat, push
+│   │   ├── app.js
+│   │   └── server.js
+│   └── test/                   Native Node backend tests
+├── README.md
+├── ARCHITECTURE.md
+└── server/.env.example
 ```
 
-No Socket.IO or polling fallback loop is used. The single Node `http.Server` hosts both Express REST routes (`/api/*`) and the `ws` WebSocket endpoint (`/ws`).
+## 4. Data Model
 
----
+### Core match data
 
-## WebSocket Endpoint & Query Parameters
+**`User`**
+- Fields: `name`, `email`, `passwordHash` (not selected by normal queries), `role` (`fan` or `admin`), timestamps.
+- Unique: lowercase/trimmed `email`.
+- Role default: `fan`.
 
-- **Development:** `ws://localhost:5000/ws?matchId=demo&since=0`
-- **Production (HTTPS):** `wss://<host>/ws?matchId=<id>&since=<lastSeq>`
+**`Match`**
+- Fields: `matchId`, `title`, `format`, `venue`, `teams.home/away`, `status`, `continuousCycles`, `cycleNumber`, `lastCompletedCycleResult`, `maxInnings`, `maxOvers`, `currentInnings`, `firstInningsScore`, `target`, `result`, score fields, wickets, legal balls, over, run rate, extras, batting/bowling team and players, `lastSeq`, timestamps.
+- Unique: `matchId`.
+- Status values: `upcoming`, `live`, `completed`.
 
-| Parameter | Required | Validation | Notes |
-| --- | --- | --- | --- |
-| `matchId` | Yes | `/^[a-zA-Z0-9_-]{1,64}$/` | Must reference an existing match in MongoDB |
-| `since` | No | Non-negative safe integer (default `0`) | Client's last successfully processed `seq` |
+**`Ball`**
+- Fields: `matchId`, `seq`, `cycleNumber`, `innings`, `over`, `ball`, batter, bowler, runs, extras, `extraType`, wicket and wicket type, `legalDelivery`, `totalRuns`, timestamp.
+- Unique compound index: `{ matchId: 1, seq: 1 }`.
+- Query indexes: match/innings/seq and match/cycle/innings/seq.
+- Wide and no-ball deliveries are not legal deliveries; `totalRuns` must equal `runs + extras`.
 
-### Close Codes
+**`SequenceCounter`**
+- `_id` is `ball_seq:<matchId>` and `seq` is atomic match-local sequence state.
+- `$inc` allocates the next ball sequence; startup synchronizes it against persisted ball/max match sequence.
 
-| Code | Meaning |
-| --- | --- |
-| `1000` | Normal close (unmount or test shutdown) |
-| `1001` | Server shutting down gracefully |
-| `1008` | Invalid or missing `matchId` or `since` query parameter |
-| `1011` | Unexpected internal replay failure (client should reconnect) |
-| `1013` | Backpressure / replay buffer limit exceeded (slow client disconnected safely) |
-| `4404` | Match not found |
+### Community and predictions
 
----
+**`ChatMessage`**
+- Fields: `matchId`, `userId`, `username`, `message`, `messageType`, created timestamp.
+- Message length: 1-500 characters.
+- Index: `{ matchId: 1, createdAt: -1 }`.
 
-## Ball Event Format
+**`Prediction`**
+- Fields: `matchId`, `userId`, `username`, `cycleNumber`, `innings`, `over`, `bucket`, `scored`, `actualRuns`, `actualBucket`, `pointsAwarded`, `isExact`, `scoredAt`, timestamps.
+- Buckets: `0-5`, `6-10`, `11+`.
+- Unique compound index: match/cycle/user/innings/over.
+- Scoring indexes support completed-over lookup and user match queries.
 
-Every live and replayed WebSocket message uses a canonical JSON format derived from the existing `Ball` Mongoose model:
+### AI and operational state
 
-```json
-{
-  "type": "ball",
-  "seq": 101,
-  "matchId": "demo",
-  "innings": 1,
-  "over": 5,
-  "ball": 2,
-  "batter": "Virat Kohli",
-  "bowler": "Mitchell Starc",
-  "runs": 4,
-  "extras": 0,
-  "extraType": "none",
-  "wicket": false,
-  "wicketType": null,
-  "legalDelivery": true,
-  "totalRuns": 4,
-  "summary": "Four!",
-  "timestamp": "2026-12-23T01:20:00.000Z",
-  "matchSnapshot": {
-    "matchId": "demo",
-    "status": "live",
-    "currentInnings": 1,
-    "score": 45,
-    "batRuns": 42,
-    "wickets": 1,
-    "legalBalls": 32,
-    "totalDeliveries": 34,
-    "currentOver": "5.2",
-    "currentRunRate": 8.44,
-    "extras": { "total": 3, "wides": 2, "noBalls": 1, "byes": 0, "legByes": 0 },
-    "battingTeam": "India",
-    "bowlingTeam": "Australia",
-    "currentBatsman": "Virat Kohli",
-    "nonStriker": "Rohit Sharma",
-    "currentBowler": "Mitchell Starc",
-    "lastSeq": 101,
-    "updatedAt": "2026-12-23T01:20:00.000Z"
-  }
-}
-```
+**`Commentary`**
+- Fields: match/ball/seq/cycle/innings/over/ball, text/fallback text, source, backfill flag, credential label, priority, status, attempts/retries, errors, processing lease/token, timestamps.
+- Unique: `{ matchId, seq }` and `{ matchId, ballId }`.
+- Status values: `pending`, `processing`, `completed`, `failed`.
 
-- Live events broadcast immediately after persistence include `matchSnapshot` (computed exclusively by `scoringService`) so the frontend updates the scoreboard without duplicating scoring math in React.
-- Historical replay events read directly from MongoDB omit `matchSnapshot`; the frontend performs a single debounced `GET /api/matches/:id` sync to refresh the authoritative scoreboard.
+**`CommentaryBackfillState`**
+- Fields: match, status, cursor sequence, batch size, target count, scanned count, jobs created, lease, error, timestamps.
+- Unique: `matchId`.
 
----
+**`GeminiQuotaState`**
+- Persisted credential/quota/model cooldown state and HTTP quota category.
+- Unique: credential label/quota group/model.
 
-## Sequence-Number Behavior
+**`ProviderCooldownState`**
+- Persisted commentary provider/model cooldown and key fingerprint state.
+- Unique: provider/model.
 
-- Each match has a dedicated atomic counter in the `SequenceCounter` collection (`_id: "ball_seq:<matchId>"`).
-- `getNextSequence(matchId)` atomically executes `findOneAndUpdate(..., { $inc: { seq: 1 } }, { upsert: true })`. The first ball receives `seq = 1`.
-- The `Ball` collection enforces a unique compound index `{ matchId: 1, seq: 1 }` and an innings query index `{ matchId: 1, innings: 1, seq: 1 }`.
-- On server startup, `ensureDemoMatch()` runs `syncSequenceFloor()` using `$max` against the highest persisted `Ball.seq`, guaranteeing sequences never reset after a restart.
+**`MatchSummary`**
+- Fields: match/cycle/milestone, innings, summary/highlights/turning point/top performances, status/provider/model/generated timestamp.
+- Unique: match/cycle/milestone.
 
----
+**`RevokedToken`**
+- SHA-256 token digest and expiry.
+- Unique token digest; TTL index removes expired revocations.
 
-## Race-Safe Reconnection & Replay Algorithm
+**`PushSubscription`**
+- User, endpoint, VAPID subscription keys, match IDs, all-matches flag, user-agent.
+- Unique: user/endpoint.
 
-A naive "fetch missed balls, then subscribe" approach can lose balls persisted between the DB query and subscription. `server/src/services/websocketService.js` implements a strict 6-step protocol:
+**`NotificationDelivery`**
+- Event key, match, event type, status and sent/failed counts.
+- Unique: `eventKey`.
 
-1. **Step A — Subscribe first:** Immediately register the connection in `subscribers.get(matchId)` with `mode = "replaying"`, an empty `replayBuffer`, and `lastSentSeq = since`. Any newly persisted ball arriving during replay is buffered instead of sent directly.
-2. **Step B — Capture persisted high-water mark:** Query MongoDB for the highest persisted `seq` for `matchId` (`highWaterMark`).
-3. **Step C — Paginated fetch:** While `cursor < highWaterMark`, query MongoDB for `{ matchId, seq: { $gt: cursor, $lte: highWaterMark } }` sorted ascending by `seq`, capped at `replayPageSize` (default `200`).
-4. **Step D — Send replay:** Stream each replayed ball in ascending order, skipping any `seq <= lastSentSeq`, updating `lastSentSeq` after each send.
-5. **Step E — Atomic buffer flush:** Synchronously (with no `await` inside the flush block) sort `replayBuffer` ascending by `seq`, drop any event with `seq <= highWaterMark` or `seq <= lastSentSeq`, and send the remaining events in order.
-6. **Step F — Transition to live:** Flip `mode = "live"`. Subsequent calls to `publishBall()` send directly when `event.seq > lastSentSeq`.
+## 5. Authentication and Authorization
 
-### Why No Ball Is Lost or Duplicated
+Signup and login validate input, hash passwords with bcrypt (12 rounds), and sign a 7-day HS256 JWT with the server `JWT_SECRET`. The login/signup response includes a safe user object and token. The same token is set in the HttpOnly `krikbuzz_session` cookie.
 
-- **Event arrives before `highWaterMark` capture:** Buffered in Step A, also included in `highWaterMark` replay (Steps C–D). Step E discards the duplicate because `seq <= highWaterMark` and `seq <= lastSentSeq`.
-- **Event arrives during replay (after `highWaterMark`):** Not in the DB replay range, buffered in Step A, flushed in Step E in ascending order.
-- **Same event appears in both replay and buffer:** Sent once during Step D; skipped in Step E.
-- **Multiple out-of-order buffered events:** Sorted by `seq` ascending before flushing.
-- **No missed balls (`since >= highWaterMark`):** Replay loop does not query pages; `lastSentSeq` stays at `since` (preventing stale replays when ahead of DB).
-- **Client disconnects mid-replay:** `close` listener marks `mode = "closed"`, clears `replayBuffer`, removes the client from `subscribers`, and replay exits on the next check.
+Cookie options:
+- Development: `Secure=false`, `SameSite=Lax`.
+- Production: `Secure=true`, `SameSite=None`.
+- Path: `/`.
 
----
+REST authentication reads a Bearer token or the cookie and:
+1. verifies JWT signature/claims,
+2. checks MongoDB for the SHA-256 token revocation digest,
+3. reloads the current user and role from MongoDB.
 
-## Frontend Reconnection, Deduplication & Gap Recovery
+Therefore token revocation and role/user deletion take effect on protected requests. Public signup always creates a fan and ignores requested role fields. Admin users are provisioned from private `ADMIN_*` environment variables or the seed script; existing accounts are never promoted.
 
-`client/src/lib/matchWebSocketClient.ts` (wrapped by `useMatchWebSocket.ts`) manages native browser WebSocket state:
+Protected/fan/admin routes use server middleware. `/matches/:id/chat` and prediction mutation require fan role. Match creation/simulation and admin AI routes require admin role.
 
-- **URL generation:** Uses `VITE_WS_URL` if provided; otherwise converts `VITE_API_URL` (`http:` → `ws:`, `https:` → `wss:`) or derives from `window.location` in production, always upgrading to `wss://` on HTTPS.
-- **Exponential backoff:** `1s → 2s → 4s → 8s → 16s → 30s` (max). Resets to `1s` after a connection stays open stably for `5s`.
-- **Single loop & unmount cleanup:** Prevents parallel sockets or reconnect timers; `dispose()` closes the socket cleanly and blocks further reconnects.
-- **Deduplication & gap recovery:**
-  - `seq <= lastProcessedSeq`: ignored.
-  - `seq === lastProcessedSeq + 1`: processed immediately.
-  - `seq > lastProcessedSeq + 1`: buffered while `recoverMissingBalls(lastProcessedSeq)` fetches missing balls via paginated `GET /api/matches/:id/balls?since=<lastProcessedSeq>`. Recovered balls and buffered events are flushed contiguously in ascending order.
-- **Connection indicator:** Reflects live socket state (`LIVE · Connected`, `Connecting...`, `Reconnecting...`, `Connection error`, `Disconnected`) and never shows `LIVE` when disconnected.
+## 6. Live Match Flow
 
----
+1. An active `MatchSimulatorService` loop calls match generation.
+2. Scoring logic calculates the next over/ball and innings state.
+3. `SequenceCounter` atomically increments `ball_seq:<matchId>`.
+4. `Ball` is inserted with a unique match/sequence constraint.
+5. Match snapshot is recalculated and persisted.
+6. Live WebSocket `ball` event is published.
+7. Commentary is enqueued asynchronously after publication.
+8. Milestone summaries and Web Push events are started without blocking simulation.
+9. Completed six-legitimate-ball overs score pending predictions.
 
-## Heartbeat, Backpressure & Error Handling
+Ball writes and broadcasts are isolated: broadcast failure does not stop simulation; a failed MongoDB write does not broadcast a ball.
 
-- **Ping/Pong heartbeat:** Runs every `30s` (unref'd timer). Clients failing to answer a ping before the next sweep are terminated and removed.
-- **Payload limit:** Incoming client frames capped at `16 KiB`.
-- **Slow-client backpressure:** Before sending, if `ws.bufferedAmount > 1 MiB` (or if `replayBuffer.length >= 500` during replay), the slow client is cleanly closed with `1013` so it can reconnect and replay without affecting other clients or growing memory unboundedly.
-- **Simulator isolation:** `simulatorService.notifyBallPersisted()` wraps WebSocket emission in `try/catch`; broadcast failures never stop simulation. Failed MongoDB writes never trigger broadcasts.
-- **Graceful shutdown:** `SIGINT` and `SIGTERM` stop the simulator, clear the listener, close all WebSocket clients with `1001`, close the HTTP server, and disconnect MongoDB.
+## 7. WebSocket Architecture
 
----
+### Connection lifecycle
 
-## Testing WebSockets Locally
+The backend attaches `WebSocketServer` to the shared Node HTTP server with path `/ws`. The URL is:
 
-### Native Browser Example
+- Development: `ws://localhost:5000/ws?matchId=<id>&since=<seq>`
+- Production: `wss://<host>/ws?matchId=<id>&since=<seq>`
 
-```js
-const ws = new WebSocket('ws://localhost:5000/ws?matchId=demo&since=0')
+`matchId` is required. `since` is optional and defaults to `0`.
 
-ws.onopen = () => console.log('Connected')
-ws.onmessage = (event) => {
-  const msg = JSON.parse(event.data)
-  if (msg.type === 'ball') {
-    console.log(`seq=${msg.seq} ${msg.over}.${msg.ball} ${msg.summary}`)
-  }
-}
-ws.onclose = (event) => console.log('Closed:', event.code, event.reason)
-```
+### Event names
 
-### Automated Tests
+The implementation publishes:
+- `ball`
+- `chat_message`
+- `leaderboard_updated`
+- `commentary`
+- `cycle_started`
 
-- Backend (auth, scoring, match APIs, WebSocket validation, live broadcast, isolation, heartbeat, backpressure, shutdown, deterministic replay race-condition tests, chat, rate limiting, mocked AI moderation, predictions, scoring, and leaderboard):
-  ```powershell
-  cd server
-  npm test
-  ```
-- Frontend WebSocket controller unit tests (URL builder, HTTPS `wss://` upgrade, payload validation, dedupe, gap recovery, backoff, dispose, auxiliary events):
-  ```powershell
-  cd client
-  node --test test/matchWebSocketClient.test.ts
-  ```
+Auxiliary events do not increment ball sequences or enter replay buffers.
 
----
+### Sequence and replay
 
-## Fan Chat, Rate Limiting, AI Moderation, Predictions & Leaderboard
+Each match owns an atomic `_id: ball_seq:<matchId>` counter. A replay connection first subscribes in replay mode, captures the persisted MongoDB high-water sequence, fetches paginated missed balls ascending, and atomically flushes events that arrived concurrently.
 
-### New MongoDB Models
+The browser:
+- ignores `seq <= lastProcessedSeq`,
+- processes contiguous `seq`,
+- buffers gaps and fetches missing balls through REST,
+- and flushes buffered/recovered balls in ascending sequence order.
 
-- **`ChatMessage`**: `{ matchId, userId, username, message (1..500 trimmed), createdAt }` with index `{ matchId: 1, createdAt: -1 }`.
-- **`Prediction`**: `{ matchId, userId, username, innings, over (0-based matching Ball.over), bucket ("0-5" | "6-10" | "11+"), scored, actualRuns, actualBucket, pointsAwarded (0 | 3 | 10), isExact, scoredAt, timestamps }`. Unique compound index `{ matchId: 1, userId: 1, innings: 1, over: 1 }` prevents duplicate predictions even under concurrent submissions.
+Reconnect delay is 1, 2, 4, 8, 16, then 30 seconds, resetting after a stable five-second connection.
 
-### Chat Flow, Rate Limiting & AI Moderation
+### Error and backpressure handling
 
-1. `POST /api/matches/:id/chat` enforces `requireSameOrigin` → `authenticateToken` → `requireRole("fan")` → `chatRateLimiter` (5 messages per 10s per `req.user.id`, HTTP `429` with `Retry-After`) → message validation (`400`) → match existence (`404`) → Gemini AI moderation (`moderationService.js`) → MongoDB save (`201`) → `chat_message` broadcast on the existing `/ws` socket.
-2. **Moderation behavior:** Uses the dedicated `CHAT_MODERATION_GEMINI_API_KEY` through the centralized Gemini HTTP client. Blocked content returns HTTP `422` and is never saved. Provider errors/timeouts/missing keys fail closed safely with HTTP `503` without crashing the backend or persisting unmoderated messages.
-3. **In-memory rate limiter limitation:** `ChatRateLimiter` tracks sliding windows in process memory. For multiple backend instances behind a load balancer, replace its `Map` with a shared Redis store (e.g., sorted-set sliding window or Lua script keyed by `chat_rl:<userId>`).
-4. **AI health and quota isolation:** `GET /api/ai/status?module=commentary|ask_match|chat_moderation|match_summary` reports the selected module's safe health/configuration status without making a provider request. The no-parameter route remains Commentary status. Modules share cooldowns only when configured with the same quota group; configure different groups only after verifying that the credentials belong to independent Google projects.
-5. **Ask Match deterministic answers:** Current score, run rate, wickets, boundary counts, batting players/team, and current bowler/team are answered from stored match data without a Gemini request when those facts are available.
+Incoming WebSocket payloads are limited to 16 KiB. Ping/pong runs every 30 seconds. Slow replay/live clients are closed with `1013` when buffered output or replay buffer limits are exceeded. Normal close uses `1000`, shutdown uses `1001`, invalid parameters use `1008`, and not-found uses `4404`.
 
-### Next-Over Predictions & Scoring
+## 8. AI Architecture
 
-- **Over numbering:** Strictly **0-based** across backend APIs, MongoDB `Prediction`, `Ball.over`, and frontend payloads (`over: 0` = first over `0.1–0.6`, displayed in the UI as `Over 1 (0.0–1.0)`).
-- **Locking:** Server rejects predictions when `innings < match.currentInnings`, `over < completedOvers`, or **any** `Ball` document exists for `{ matchId, innings, over }` (including a wide or no-ball).
-- **Scoring trigger:** On the 6th legal delivery of an over (`ball.legalDelivery && ball.ball === 6`), `server.js` invokes `scoreCompletedOver(matchId, innings, over)` and broadcasts `leaderboard_updated` over the existing `/ws` socket.
-- **Rules:** Delegates to `scoringService.calculateInningsScore()` so total runs include extras and incomplete overs with wides/no-balls are never scored. Exact bucket = **10 pts**, adjacent bucket (`0-5`↔`6-10`, `6-10`↔`11+`) = **3 pts**, non-adjacent (`0-5`↔`11+`) = **0 pts**.
-- **Idempotency:** Each prediction is updated with filter `{ _id, scored: false }`, guaranteeing points are never awarded twice.
+### Ball commentary
 
-### Leaderboard Calculation
+Ball commentary uses an in-process FIFO queue backed by MongoDB `Commentary` records. Live commentary jobs are processed with bounded concurrency and retries. Provider attempts can produce primary Gemini, fallback provider, or rule-based results. Live balls are published before commentary work and commentary latency does not block simulation or WebSocket delivery.
 
-`GET /api/matches/:id/leaderboard` aggregates persisted `Prediction` documents scoped strictly to `matchId`:
-- Groups by `userId`, sums `totalPoints`, counts `correctPredictions` (`isExact === true`) and `totalPredictions`.
-- Ranks descending by `totalPoints`, breaking ties by `correctPredictions` desc → `totalPredictions` asc → `username` asc.
-- Projects only `{ rank, userId, username, totalPoints, correctPredictions, totalPredictions }` — never emails, password hashes, JWTs, or roles.
+Historical balls are not automatically requeued on restart; admins can start bounded backfill with `/api/admin/ai/commentary/backfill`.
 
-### Required Environment Variables
+### Ask the Match
 
-- `COMMENTARY_GEMINI_API_KEY` and `COMMENTARY_GEMINI_FALLBACK_API_KEY`
-- `ASK_MATCH_GEMINI_API_KEY`
-- `MATCH_SUMMARY_GEMINI_API_KEY`
-- `CHAT_MODERATION_GEMINI_API_KEY`
-- Models: `COMMENTARY_GEMINI_MODEL`, `COMMENTARY_GEMINI_FALLBACK_MODEL`, `ASK_MATCH_GEMINI_MODEL`, `MATCH_SUMMARY_GEMINI_MODEL`, `CHAT_MODERATION_GEMINI_MODEL`.
-- Quota groups: `COMMENTARY_GEMINI_QUOTA_GROUP`, `COMMENTARY_GEMINI_FALLBACK_QUOTA_GROUP`, `ASK_MATCH_GEMINI_QUOTA_GROUP`, `MATCH_SUMMARY_GEMINI_QUOTA_GROUP`, `CHAT_MODERATION_GEMINI_QUOTA_GROUP`. Keys in one Google project must share a group; key values are never exposed to clients.
-- `COMMENTARY_GEMINI_DAILY_REQUEST_BUDGET` (default `250` requests per UTC day per commentary credential; excess balls receive the explicitly labelled rule-based fallback).
+Ask the Match first validates the question and computes cricket statistics from MongoDB balls and match state. It refuses prompt-injection/secret probes and personal-information requests. Gemini receives structured, verified JSON plus a strict system instruction; provider failures return `503` rather than fabricated answers.
 
----
+### Moderation
 
-## Fresh Match Creation & T20 Lifecycle
+Chat moderation runs deterministic rules before provider moderation. Gemini chat moderation is fail-closed if its key, provider, timeout, or response is unavailable. Rejected content is not persisted or broadcast.
 
-- `POST /api/matches` (admin-only) delegates to `matchLifecycleService.createAndStartMatch()`:
-  - Persists a brand-new T20 match (`currentInnings: 1`, `score: 0/0`, `status: "live"`) with an isolated `SequenceCounter` (`ball_seq:<matchId>`). Existing matches return `409 Conflict` and are never overwritten.
-  - **Automatically starts** its simulator immediately after persistence succeeds (unless `startSimulator: false` is explicitly passed) and verifies `simulator.running === true` before returning `201 Created`. Never starts a simulator if DB persistence fails.
-- `matchLifecycleService.startMatchSimulator(matchId)` is strictly idempotent: validates match ID (`400`), confirms existence (`404`), rejects completed or legacy `currentInnings > maxInnings` matches (`409 MATCH_COMPLETED`), syncs `SequenceCounter` floor via `$max`, and ensures at most one active loop per match.
-- **Server restart recovery (`recoverLiveMatchSimulators()`):** After MongoDB connects on startup, queries `{ status: "live" }`, skips ineligible/legacy matches (`currentInnings > maxInnings`), sweeps any pending completed overs idempotently, and resumes each valid live match simulator once. Concurrent recovery calls share a single in-flight pass, and per-match failures are isolated without crashing the server.
-- `matchService.generateAndPersistNextBall()` enforces T20 rules:
-  - Maximum `2` innings (`maxInnings = 2`) and `20` overs per innings (`maxOvers = 20`, `120` legal balls).
-  - An innings ends at `10` wickets, `20` completed overs, or when the chasing team reaches `target` (`firstInningsScore + 1`) in innings `2`.
-  - When innings `2` ends, `status` becomes `"completed"`, `result` is stored, the simulator stops permanently, no further balls broadcast, and both predictions and simulate `start`/`step` return `409 MATCH_COMPLETED`.
-  - Legacy matches already past `maxInnings` (such as historical `demo`) are marked `"completed"` safely without deleting balls, chat, or predictions.
+### Match summaries
 
----
+Match summaries use a dedicated Gemini client and persist unique match/cycle/milestone records. Summary generation is triggered asynchronously for innings and match milestones or by an admin endpoint.
 
-## AI Ball-by-Ball Commentary (Async Queue)
+### Failure and quota handling
 
-- Model: **`Commentary`** (`matchId`, `ballId`, `seq`, `innings`, `over`, `ball`, `text`, `status`: `pending | processing | completed | failed`, `attempts`, `errorCode`, `generatedAt`, timestamps). Unique indexes on `{ matchId: 1, seq: 1 }` and `{ matchId: 1, ballId: 1 }`.
-- Queue: `commentaryService.js` runs an in-process FIFO queue (`maxConcurrency = 2`, `maxQueueSize = 200`, `maxAttempts = 3` with backoff `[600, 1800, 4000]ms` for retryable failures only).
-- Non-blocking guarantee: `enqueueBall()` returns immediately via `setImmediate` after `websocketService.publishBall()`. Gemini latency or outages never block persistence, scoring, simulation, or ball broadcasting.
-- Auxiliary WS event: `{ type: "commentary", matchId, seq, innings, over, ball, text, status, generatedAt }` published via `publishEvent()` — never increments ball `seq` and never enters replay buffers.
-- Historical balls are **not** auto-queued on server restart.
+Gemini modules use separate environment keys, quota groups, priorities, timeout and retry settings. Provider 429 and timeout outcomes set cooldowns; cooldowns and provider cooldown state can be persisted and restored in MongoDB. The implementation also supports Groq and OpenRouter-compatible commentary routing. No AI status or moderation call is allowed to expose credentials.
 
----
+## 9. Prediction and Leaderboard Flow
 
-## Ask the Match (Grounded AI Assistant)
+Predictions use 0-based `over` values matching `Ball.over`; over `0` means the first over.
 
-- `POST /api/matches/:id/ask` (authenticated, same-origin, `question` 1–300 chars) loads the selected match and current innings deliveries (`limit 500`), calculates deterministic cricket stats via `scoringService` (`score`, `wickets`, `overs`, `legalBalls`, `runRate`, `extras`, `boundaries`, `currentPartnership`, `previousCompletedOver`, `lastBall`, `topScorer`, `topBowler`, `currentBatsman`, `currentBowler`, and innings-2 chase math).
-- Deterministic guards refuse prompt injection/secret probes, personal-information requests, missing player data, missing completed overs, and missing chase targets without calling Gemini.
-- Gemini receives structured verified JSON context + strict `systemInstruction` treating `<question>` as untrusted input. Provider failures/timeouts return clean `503` without fabricating answers or leaking secrets.
+Submission validates innings, cycle, over range, bucket, match status, and over lock:
+- the innings cannot be earlier than the active innings,
+- the over cannot already be completed,
+- any existing Ball for the match/cycle/innings/over locks the prediction.
+
+The unique cycle-aware prediction index prevents duplicate submissions for the same user/match/cycle/innings/over.
+
+At the 6th legal ball of an over, the server calculates total runs for that over, gets the bucket, and idempotently updates unscored prediction documents:
+- exact bucket: 10 points,
+- adjacent bucket: 3 points,
+- non-adjacent bucket: 0 points.
+
+The leaderboard aggregates predictions by user and ranks by total points descending, exact predictions descending, total predictions ascending, and username ascending.
+
+## 10. Trade-offs and Design Decisions
+
+### Implemented choices
+
+- **MongoDB/Mongoose:** Provides a straightforward document model for evolving match state and durable jobs. Atomic counters and compound unique indexes provide sequence and duplicate protection.
+- **Native `ws`:** Keeps REST and WebSocket traffic on one HTTP server and avoids another real-time dependency.
+- **REST replay:** Reconnects can recover missed balls and page through MongoDB after transport loss.
+- **MongoDB-backed AI state:** Quota cooldown and commentary queue state survive a backend restart.
+- **Asynchronous AI:** Ball commentary is never allowed to block match persistence or live broadcasts.
+- **Server-owned cricket state:** The frontend consumes server-computed snapshots instead of independently scoring deliveries.
+- **Same-origin checks and role middleware:** Mutation routes are restricted by origin, authentication, and role where appropriate.
+
+### Security considerations
+
+JWT secrets and AI/provider/VAPID private keys are server-only. Password hashes use bcrypt and normal auth queries do not select `passwordHash`. Revoked tokens are SHA-256 digests rather than raw JWT values. CORS is restricted to `CLIENT_URL`.
+
+### Known single-instance limitations
+
+- The chat sliding-window limiter is in-memory.
+- Match simulator loops and commentary worker queues are in-process.
+- WebSocket subscribers and replay buffers exist in each Node process.
+
+These features are not horizontally load-balanced. Shared Redis state/Pub/Sub would be a future improvement for chat limits and cross-instance WebSocket fan-out.
+
+### AI and deployment constraints
+
+AI latency and provider quotas can affect commentary, summaries, moderation, and Ask the Match. Provider failures are bounded by cooldown/retry logic, but production credentials and outage behavior remain externally dependent. Cross-site auth in production requires HTTPS, exact CORS origin configuration, and `Secure/SameSite=None` browser support.

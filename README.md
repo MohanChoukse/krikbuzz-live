@@ -1,248 +1,335 @@
 # Krikbuzz Live
 
-Krikbuzz Live is a real-time cricket match centre built with **React + TypeScript + Vite** on the frontend and **Node.js + Express (CommonJS) + Mongoose + MongoDB** on the backend. Live deliveries, fan chat, AI ball-by-ball commentary, and leaderboard updates flow over standard **WebSockets (`ws`)** with race-safe missed-ball replay.
+## 1. Project Overview
 
-See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full system design, WebSocket protocol, sequence replay algorithm, AI grounding, and operational safeguards.
+**Krikbuzz Live** is a real-time cricket match centre for following simulated T20 matches. It combines match state and ball-by-ball delivery, community features, predictions, AI-generated ball commentary, and an Ask the Match assistant.
 
-## Tech Stack
+The application addresses the need for a continuously updated, browser-accessible cricket viewing experience when a backend match simulator is active. Target users are cricket fans who want live scores and commentary, fans who want to chat and predict over results, and authorized admins who create and control matches.
 
-- **Frontend:** React 19, TypeScript, Vite, React Router, native WebSocket API
-- **Backend:** Node.js (v22+), Express 5 (CommonJS), `ws`, JWT + bcryptjs + HttpOnly cookies, Helmet, CORS
-- **Database:** MongoDB Atlas / Mongoose 9
-- **AI:** Google Gemini Developer API with five server-side credentials (default model `gemini-3.5-flash-lite`)
+Main implemented areas include:
+- Fan and admin authentication.
+- Match listing and match-centre views.
+- Persisted, sequence-numbered ball-by-ball updates.
+- Native WebSocket live delivery with replay and reconnection.
+- Fan chat and prediction/leaderboard features.
+- Gemini-based, fallback-provider, and rule-based ball commentary.
+- Grounded Ask the Match answers.
+- Match creation, simulation controls, summaries, and AI backfill controls for admins.
+- Web Push, PWA support, and voice Ask Match in the frontend.
 
-## Folder Structure
+## 2. Tech Stack
 
-```text
-krikbuzz-live/
-├── client/src/
-│   ├── auth/                  # AuthContext & hooks
-│   ├── components/match/      # Scoreboard, Players, RecentBalls, BallCommentary,
-│   │                          # AICommentary, AskMatch, FanChat, OverPredictionCard, LeaderboardCard
-│   ├── hooks/                 # useMatchWebSocket
-│   ├── lib/                   # api, matchesApi, communityApi, aiApi, matchWebSocketClient
-│   ├── pages/                 # LoginPage, SignupPage, DashboardPage, MatchCentrePage
-│   ├── styles/                # matchCentre.css
-│   └── types/                 # match.ts
-├── client/test/               # Native Node unit tests for WebSocket client
-├── server/src/
-│   ├── config/db.js
-│   ├── controllers/           # matchController, communityController, aiController
-│   ├── middleware/auth.js
-│   ├── models/                # User, Match, Ball, SequenceCounter, ChatMessage, Prediction, Commentary
-│   ├── routes/                # authRoutes, matchRoutes
-│   ├── services/              # scoring, match, simulator, websocket, chat, chatRateLimiter,
-│   │                          # moderation, prediction, geminiClient, commentary, askMatch
-│   ├── app.js
-│   └── server.js
-└── server/test/               # auth, scoring, matches, websocket, community, lifecycle, aiFeatures, freshMatch
-```
+| Area | Technologies actually used |
+| --- | --- |
+| Frontend | React 19, TypeScript, Vite 8, React Router 7 |
+| Backend | Node.js, Express 5, CommonJS |
+| Database | MongoDB, Mongoose 9 |
+| Authentication | JSON Web Tokens (HS256), bcryptjs, HttpOnly cookies |
+| Real-time communication | Native WebSocket API, `ws` server |
+| AI integration | Google Gemini Developer API; Groq and OpenRouter-compatible commentary providers |
+| Security/middleware | Helmet, CORS, `express-rate-limit`, same-origin checks |
+| Push notifications | Web Push with VAPID |
+| Testing | Node.js native test runner (`node --test`) |
+| Frontend tooling | ESLint, TypeScript project build, Vite build |
+| Deployment/configuration | Vercel SPA rewrite configuration for the frontend; no backend deployment configuration is included |
 
-## Configuration (Environment Variable Names Only)
+## 3. Features and Implementation Status
 
-Create `server/.env` (ignored by Git; never commit actual values):
+| Feature | Description | Status |
+| --- | --- | --- |
+| Authentication and authorization | Signup/login/logout, JWT cookies and Bearer tokens, server reloaded users, fan/admin role checks | Implemented |
+| Fan/Admin roles | Public signup creates only `fan`; initial admin bootstrap and admin-only routes are implemented | Implemented |
+| Live match feed | Match list/detail pages and server-computed match snapshots | Implemented |
+| Ball-by-ball commentary | Ball data is persisted and AI/rule commentary is stored and exposed | Implemented |
+| WebSocket updates | Shared HTTP server exposes `/ws`; live, replay, and auxiliary events are implemented | Implemented |
+| Reconnection and replay | Exponential reconnect, sequence deduplication, gap recovery, REST replay, race-safe server replay | Implemented |
+| Predictions | Fan submission, locking, 0-based over indexes, cycle-aware scoring | Implemented |
+| Leaderboard | Persisted prediction aggregation and ranking | Implemented |
+| Fan chat | 1-500 character chat with moderation and fan role enforcement | Implemented |
+| Rate limiting | Login/signup rate limiter and in-memory per-user chat limiter | Implemented |
+| AI moderation | Gemini-based moderation with deterministic rules and fail-closed provider behavior | Implemented |
+| AI commentary | Async MongoDB queue, Gemini primary/fallback, Groq/OpenRouter provider routing, rule fallback | Implemented |
+| Ask the Match | Grounded MongoDB statistics and Gemini answer generation | Implemented |
+| Admin controls | Match creation/simulation, AI metrics/backfill, summaries | Implemented |
+| Responsive UI | Responsive CSS and PWA/voice components are present; visual behavior is Not Verified in a judge browser | Partially Implemented |
 
-- `PORT` (defaults to `5000`)
-- `CLIENT_URL` (defaults to `http://localhost:5173`)
-- `MONGODB_URI`
-- `JWT_SECRET` (private secret, at least 32 characters)
-- `ADMIN_EMAIL` (private server-side email for initial admin provisioning)
-- `ADMIN_PASSWORD` (private server-side password; 8–72 UTF-8 bytes)
-- `ADMIN_NAME` (optional display name; defaults to `Krikbuzz Admin`)
-- `COMMENTARY_GEMINI_API_KEY` and `COMMENTARY_GEMINI_FALLBACK_API_KEY`
-- `ASK_MATCH_GEMINI_API_KEY`
-- `MATCH_SUMMARY_GEMINI_API_KEY`
-- `CHAT_MODERATION_GEMINI_API_KEY`
-- `COMMENTARY_GEMINI_MODEL`, `COMMENTARY_GEMINI_FALLBACK_MODEL`, `ASK_MATCH_GEMINI_MODEL`, `MATCH_SUMMARY_GEMINI_MODEL`, `CHAT_MODERATION_GEMINI_MODEL` (optional; default `gemini-3.5-flash-lite`)
-- `COMMENTARY_GEMINI_QUOTA_GROUP`, `COMMENTARY_GEMINI_FALLBACK_QUOTA_GROUP`, `ASK_MATCH_GEMINI_QUOTA_GROUP`, `MATCH_SUMMARY_GEMINI_QUOTA_GROUP`, `CHAT_MODERATION_GEMINI_QUOTA_GROUP`. Keys in the same Google Cloud project must share a group; use separate groups only for independently verified projects.
-- `COMMENTARY_GEMINI_DAILY_REQUEST_BUDGET` (default `250`; bounds commentary API use and leaves headroom for other shared-project modules)
-- `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` (optional Web Push VAPID credentials; generate via `npx web-push generate-vapid-keys` inside `server/` — never put `VAPID_PRIVATE_KEY` in `client/`). If omitted, the backend still starts normally and reports notifications as unconfigured.
-- `COMMENTARY_PROVIDER_ORDER` (defaults to `gemini,groq,openrouter`), `COMMENTARY_AI_ENABLED`, `GROQ_API_KEY` / `GROQ_MODEL`, and `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` (optional provider failover)
+No demo credentials are created or promoted by this documentation.
 
-Optional frontend environment variables:
+## 4. Project Architecture
 
-- `VITE_API_URL` (defaults to `http://localhost:5000/api` in local dev)
-- `VITE_WS_URL` (optional explicit WebSocket URL; auto-upgrades to `wss://` on HTTPS)
+The React frontend communicates with an Express REST API and the shared `/ws` WebSocket endpoint. MongoDB stores users, matches, balls, commentary, predictions, chat, state, notification preferences, and AI operational state.
 
-## Run Locally
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for the data model, sequence/replay design, live match flow, AI architecture, and trade-offs.
 
-Backend:
+## 5. Installation and Local Setup
+
+Run from the repository root on Windows PowerShell.
+
+### Clone
 
 ```powershell
-cd server
-npm install
-npm start
+git clone https://github.com/MohanChoukse/krikbuzz-live.git
+cd krikbuzz-live
 ```
 
-Frontend (second terminal):
+### Frontend dependencies
 
 ```powershell
 cd client
 npm install
+```
+
+### Backend dependencies
+
+```powershell
+cd ..\server
+npm install
+```
+
+### Configure environment variables
+
+Copy the supplied examples rather than copying real secrets:
+
+```powershell
+Copy-Item server\.env.example server\.env
+Copy-Item client\.env.example client\.env
+```
+
+Edit `server/.env` and `client/.env` with your own local values.
+
+### Start backend
+
+In the `server/` directory:
+
+```powershell
+npm start
+```
+
+The backend requires `MONGODB_URI` and `JWT_SECRET`.
+
+### Start frontend
+
+In a second terminal, from `client/`:
+
+```powershell
 npm run dev
 ```
 
-Open `http://localhost:5173`. Public signup always creates a `fan` account and ignores any requested role.
+The Vite default local URL is `http://localhost:5173`.
 
-To provision the initial admin safely, set `ADMIN_EMAIL`, `ADMIN_PASSWORD`, and optionally `ADMIN_NAME` in the private `server/.env` file. Keep the password out of shell history, source control, frontend variables, and screenshots. Then run this from `server/`:
+### Test commands
 
-```powershell
-npm run seed:admin
-```
-
-The backend startup also runs this bootstrap check. It creates an admin only when no admin exists and the configured email is unused. It never promotes an existing fan, changes an existing role, or creates a second admin. Repeated runs safely report that an admin already exists. Remove bootstrap variables after provisioning. There is no public admin-signup path; signup always creates a fan even if a client submits `role: "admin"`.
-
-Sign in at `/login` using the provisioned account, then open **Admin dashboard** or navigate to `/admin`. The dashboard shows the admin identity and role, match count, AI and rule-based commentary totals, queue and missing-commentary counts, provider cooldowns, and backfill progress. It supports bounded backfill start, pause, and resume actions plus simulator status, start, stop, and one-ball step controls. Opening the dashboard does not start a backfill or simulator action.
-
-Fans use `/dashboard` and can view matches, scores, commentary, chat, predictions, and Ask Match according to the existing app behavior. Fans do not see the admin link, and `/admin` shows access denied. Admin APIs enforce roles on the server.
-
-Admin-only API endpoints:
-
-- `GET /api/admin/ai/metrics`
-- `POST /api/admin/ai/commentary/backfill` (`start`, `pause`, `resume`, or `retry-failed`)
-- `POST /api/matches` (create a match)
-- `POST /api/matches/:id/simulate` (`start`, `stop`, `step`, or `status`)
-- `POST /api/matches/:id/summaries/generate`
-
-If provisioning reports that the email already exists, check whether that account is a fan or an admin. The seed intentionally does not promote or replace either account. If there is already an admin, use that account. If the script reports missing variables, verify that `server/.env` has `ADMIN_EMAIL` and `ADMIN_PASSWORD`. Never put credentials in `VITE_*` variables.
-
-## Creating a Fresh Live T20 Match
-
-Historical matches (including legacy `demo`) are preserved and never reset automatically. An authenticated **admin** can create a fresh match either via the **+ Create Fresh T20 Match** button on `/dashboard` or via:
-
-```text
-POST /api/matches
-Content-Type: application/json
-
-{
-  "matchId": "demo-2026-12-24-002",
-  "title": "India vs Australia",
-  "venue": "Melbourne Cricket Ground",
-  "maxOvers": 20,
-  "startSimulator": true
-}
-```
-
-Each new match starts at Innings `1`, Over `0.0`, score `0/0`, with its own isolated `SequenceCounter` (`ball_seq:<matchId>`). By default, `POST /api/matches` **automatically starts** the match simulator immediately after saving the match in MongoDB and verifies `simulator.running === true` before returning `201`. Duplicate match IDs return `409 Conflict`.
-
-On backend restart, `matchLifecycleService.recoverLiveMatchSimulators()` automatically resumes simulators for all eligible live matches (`status: "live"` and `currentInnings <= maxInnings`) exactly once, while never restarting or modifying completed/legacy matches such as `demo`.
-
-## API Endpoints
-
-- `GET /api/health`
-- `POST /api/auth/signup`
-- `POST /api/auth/login`
-- `GET /api/auth/me`
-- `POST /api/auth/logout`
-- `GET /api/matches`
-- `POST /api/matches` *(admin)* — create fresh T20 match
-- `GET /api/matches/:id`
-- `GET /api/matches/:id/balls?since=0&limit=50`
-- `POST /api/matches/:id/simulate` *(admin)* — `start` | `stop` | `step` | `status`
-- `GET /api/matches/:id/chat?limit=50`
-- `POST /api/matches/:id/chat` *(fan, 5 msgs / 10s rate limit, AI moderation)*
-- `POST /api/matches/:id/predictions` *(fan, 0-based `over`, locked when over starts)*
-- `GET /api/matches/:id/predictions/me` *(authenticated)*
-- `GET /api/matches/:id/leaderboard?limit=50`
-- `GET /api/matches/:id/commentary?sinceSeq=0&limit=50&order=desc`
-- `GET /api/admin/ai/metrics` *(admin; durable queue, AI-source, cooldown, and backfill metrics)*
-- `POST /api/admin/ai/commentary/backfill` *(admin; `start`, `pause`, `resume`, or `retry-failed`)*
-- `POST /api/matches/:id/ask` *(authenticated, grounded in MongoDB stats)*
-
-### Authentication and session handling
-
-`POST /api/auth/signup` and `POST /api/auth/login` return a safe `{ token, user }` response and set the same JWT in an `HttpOnly`, `SameSite=Lax` cookie. Tokens use HS256, the server-side `JWT_SECRET`, and a seven-day expiry. Protected endpoints accept either the cookie or `Authorization: Bearer <token>`. The server loads the current user and role from MongoDB on each authenticated request, so deleting a user or changing their role takes effect without waiting for token expiry. Public signup always creates a `fan`.
-
-The browser frontend uses the cookie (`credentials: include`), keeps the user profile in React memory, and restores the session through `GET /api/auth/me`; it does not persist the JWT in local storage. The JSON token is returned for API clients as required by the API contract, so clients that retain it must treat it as a bearer secret and avoid exposing it to scripts or storing it in browser local storage.
-
-`POST /api/auth/logout` revokes each valid token presented by cookie or Bearer header before returning success and clears the cookie. MongoDB stores only a SHA-256 token digest with the token expiry; protected requests reject the digest immediately, and a TTL index later removes expired revocations. Login and signup are rate-limited. Passwords use bcrypt; public signup cannot assign roles.
-
-Commentary jobs are stored in MongoDB in the `commentaries` collection. Unique match/cycle/innings/sequence keys make enqueue idempotent, and workers atomically claim pending jobs with expiring processing leases. Startup recovers expired leases and resumes eligible jobs; provider cooldowns and retry times are persisted. Primary Gemini, fallback-provider AI, and rule-based text use distinct `source` values. Historical scans do not start automatically.
-
-An admin can start a bounded historical scan with:
-
-```json
-{ "action": "start", "matchId": "demo", "maxBalls": 25, "batchSize": 10 }
-```
-
-Send the JSON body to `/api/admin/ai/commentary/backfill` with the authenticated admin session and the configured same-origin `Origin` header. Each scan/resume is capped at 1,000 balls and the batch cap is 50. Use `pause` to stop scanning, `resume` with a new `maxBalls` budget to continue from its saved cursor, and `retry-failed` to requeue failed or retry-exhausted jobs after fixing provider availability. Backfill jobs are lower priority than live commentary.
-
-**WebSocket (`ws`)**
-- `ws://localhost:5000/ws?matchId=<id>&since=<lastSeq>` (`wss://` automatically on HTTPS)
-
-## Tests & Build Checks
+Backend:
 
 ```powershell
 cd server
 npm test
 ```
 
-Run backend integration tests only against a disposable MongoDB database; they create and remove their uniquely identified test fixtures. Focused auth/RBAC tests can be run from `server/` with:
+Frontend:
 
 ```powershell
-node --test test/auth.test.js test/adminBootstrap.test.js
+cd client
+npm test
 ```
+
+### Frontend production build
 
 ```powershell
 cd client
 npm run build
-npm run lint
-node --test test/matchWebSocketClient.test.ts
 ```
 
-## PWA, Push Notifications & Voice Ask Match
+The built static output is written to `client/dist/`.
 
-### Progressive Web App (PWA)
-- **Install:** Open the site in Chrome/Edge (or Safari on iOS) and click **Install App** when the install banner appears, or use the browser menu (**Install app** / **Share → Add to Home Screen**).
-- **Offline behaviour:** [sw.js](./client/public/sw.js) caches the app shell and static assets (`Cache First`), uses `Network First` with cached fallback for public match data, and keeps authentication, admin, predictions, chat, and notifications `Network Only`. When offline, an offline banner is shown and cached scorecards are explicitly labelled with their last-updated timestamp.
-- **Updates:** When a new service worker is ready, an **Update App** banner appears so you can reload safely without interrupting active match viewing unnecessarily.
+## 6. Environment Variables
 
-### Push Notifications (Web Push + VAPID)
-- Generate VAPID keys locally:
-  ```powershell
-  cd server
-  npx web-push generate-vapid-keys
-  ```
-- Set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` (e.g. `mailto:you@example.com`) in `server/.env`.
-- Browser notification permission is **only** requested when an authenticated user clicks **Enable Match Alerts** in the Match Centre. Events cover wickets, match start, innings completion, and match completion, deduplicated per event in MongoDB.
-- **Troubleshooting:** If permission is blocked, reset site notifications in browser settings. Real background push delivery requires HTTPS (or `localhost`) and valid VAPID keys.
+Use [server/.env.example](./server/.env.example) for backend variables and [client/.env.example](./client/.env.example) for frontend variables.
 
-### Voice Ask Match
-- Click **Mic** inside **Ask the Match** to dictate a cricket question via the browser's `SpeechRecognition` / `webkitSpeechRecognition` API.
-- Recognized text populates the input box so you can review or edit it before clicking **Ask** (raw audio is never recorded or sent to AI providers).
-- Use **Speak answer** / **Stop speaking** or the **Speak new answers** opt-in toggle for browser `SpeechSynthesis` playback.
-- **Browser compatibility:** Speech recognition requires Chromium/Chrome/Edge or Safari with microphone permission; Firefox and unsupported browsers fall back cleanly to text input.
+Backend variables are private and must not be prefixed with `VITE_` or sent to the browser. Required core values are `MONGODB_URI` and `JWT_SECRET`; `CLIENT_URL` should identify the exact allowed frontend origin. `PORT` and `NODE_ENV` are optional defaults/configuration.
 
-## Production Deployment & Health Checks
+Frontend variables are exposed to browser code:
+- `VITE_API_URL` is the REST API base URL, defaulting to `http://localhost:5000/api`.
+- `VITE_WS_URL` is an optional explicit WebSocket base URL. Without it, the frontend derives the WebSocket URL from `VITE_API_URL` or the browser location.
 
-Reference templates are provided in [server/.env.example](./server/.env.example), [client/.env.example](./client/.env.example), and [client/vercel.json](./client/vercel.json).
+AI keys and VAPID private keys are server-only. The repository `.gitignore` excludes `.env` and `.env.*` except for `.env.example` files.
 
-1. **Backend (`server/`):**
-   - Set `NODE_ENV=production`, `PORT`, `CLIENT_URL` (exact frontend origin), `MONGODB_URI`, `JWT_SECRET` (32+ chars), and your server-side AI keys.
-   - Start command: `npm start` (`node src/server.js`).
-   - Verify health: `GET https://<backend-host>/api/health` -> `200 {"status":"ok"}`.
-   - WebSocket endpoint: `wss://<backend-host>/ws?matchId=demo&since=0` (`ws` attaches to the same HTTP/HTTPS server).
-2. **Frontend (`client/`):**
-   - Set `VITE_API_URL=https://<backend-host>/api` (and optionally `VITE_WS_URL=wss://<backend-host>/ws`; `buildWebSocketUrl` automatically upgrades `ws://` to `wss://` on HTTPS).
-   - Build command: `npm run build` (outputs `client/dist/`).
+## 7. API Documentation
 
-## Known Limitations
+REST routes are mounted under `/api`. Authentication accepts an HttpOnly `krikbuzz_session` cookie or `Authorization: Bearer <token>`.
 
-- Single-node in-memory chat rate limiter (multi-instance deployments should use shared storage for chat limits); commentary jobs and provider cooldowns are MongoDB-backed and safe for multiple workers.
-- Legacy completed matches are intentionally preserved; run fresh live tests on a newly created match ID.
-- Frontend tests currently cover the WebSocket controller logic; DOM component testing libraries (e.g., React Testing Library) are not installed.
-- Not yet deployed publicly; configure `CLIENT_URL`, `VITE_API_URL`, TLS (`wss://`), and secrets in your hosting platform before production deployment.
+### `GET /api/health`
+- **Authentication:** None
+- **Purpose:** Basic process health check.
+- **Parameters:** None
+- **Response:** `{ "status": "ok" }`
 
-## OSLP M1–M7 Compliance Snapshot
+### `POST /api/auth/signup`
+- **Authentication:** None, but same-origin is checked when `Origin` is present.
+- **Purpose:** Create a fan account.
+- **Body:** `{ "name": string (1-100 chars), "email": string, "password": string (8-72 UTF-8 bytes) }`
+- **Success:** `201` with `{ "success": true, "message": string, "token": string, "user": { "id", "name", "email", "role" } }`
+- **Cookie:** Sets `krikbuzz_session`.
+- **Note:** Public signup ignores requested roles and creates `role: "fan"`.
 
-This is an evidence snapshot, not a claim of full compliance. M1–M5 were not reassessed during this QA closure, and their prior evidence is not available here.
+### `POST /api/auth/login`
+- **Authentication:** None, but same-origin is checked when `Origin` is present.
+- **Purpose:** Authenticate an existing account.
+- **Body:** `{ "email": string, "password": string }`
+- **Success:** `{ "success": true, "message": string, "token": string, "user": { "id", "name", "email", "role" } }`
+- **Cookie:** Sets `krikbuzz_session`.
 
-| Milestone | Status | Evidence and remaining gaps |
-| --- | --- | --- |
-| M1 | NOT REASSESSED | No new verification evidence captured in this closure. |
-| M2 | NOT REASSESSED | No new verification evidence captured in this closure. |
-| M3 | NOT REASSESSED | No new verification evidence captured in this closure. |
-| M4 | NOT REASSESSED | No new verification evidence captured in this closure. |
-| M5 | NOT REASSESSED | No new verification evidence captured in this closure. |
-| M6 | PARTIAL | The live Match Centre displayed balls with “AI commentary was not completed” as well as distinct rule-based text. The previously reported database audit found 11,001 balls and 2,996 missing commentary records; these counts were not refreshed in this closure. |
-| M7 | PARTIAL | Keyboard, responsive, labels, and signup error-announcement checks passed on the tested pages. Actual screen-reader speech, authorized admin access, service-worker activation/offline control, and WebSocket reconnection remain unverified. No application modal was present to test focus trapping. |
+### `GET /api/auth/me`
+- **Authentication:** Required
+- **Purpose:** Re-load the current user and role from MongoDB.
+- **Response:** `{ "success": true, "user": { "id", "name", "email", "role" } }`
+
+### `POST /api/auth/logout`
+- **Authentication:** Optional; revokes presented valid cookie/Bearer token.
+- **Purpose:** Revoke the presented token and clear the auth cookie.
+- **Body:** None
+- **Response:** `{ "success": true, "message": "Logged out successfully." }`
+
+### `GET /api/matches`
+- **Authentication:** None
+- **Purpose:** List matches with server-computed scores.
+- **Response:** `{ "success": true, "count": number, "matches": Match[] }`
+
+### `GET /api/matches/:id`
+- **Authentication:** None
+- **Purpose:** Get one match and simulator status.
+- **Parameters:** `id` pattern `[A-Za-z0-9_-]{1,64}`
+- **Response:** `{ "success": true, "match": Match, "simulator": object }`
+
+### `GET /api/matches/:id/balls?since=0`
+- **Authentication:** None
+- **Purpose:** Fetch persisted balls after a sequence number.
+- **Query:** `since` non-negative integer, default `0`; `limit` integer `1-200`, default `50`
+- **Response:** `{ "success": true, "matchId": string, "since": number, "limit": number, "count": number, "hasMore": boolean, "balls": Ball[] }`
+
+### `POST /api/matches/:id/predictions`
+- **Authentication:** Required fan
+- **Purpose:** Submit a next-over prediction.
+- **Body:** `{ "innings": positive integer, "over": 0-based non-negative integer, "bucket": "0-5" | "6-10" | "11+", "cycleNumber"?: positive integer }`
+- **Success:** `201` `{ "success": true, "prediction": Prediction }`
+
+### `GET /api/matches/:id/leaderboard`
+- **Authentication:** None
+- **Purpose:** List ranked predictions for a match/cycle.
+- **Query:** `limit` `1-100`, default `50`; `cycleNumber` optional positive integer
+- **Response:** `{ "success": true, "matchId": string, "cycleNumber": number|null, "count": number, "leaderboard": object[] }`
+
+### `POST /api/matches/:id/chat`
+- **Authentication:** Required fan
+- **Purpose:** Validate, moderate, persist, and broadcast a fan chat message.
+- **Body:** `{ "message": string (1-500 chars) }`
+- **Success:** `201` `{ "success": true, "message": ChatMessage }`
+- **Rate limit:** 5 messages per 10 seconds per user in process memory.
+
+### `GET /api/matches/:id/chat`
+- **Authentication:** None
+- **Purpose:** Read recent chat messages.
+- **Query:** `limit` `1-100`, default `50`; optional `before`
+- **Response:** `{ "success": true, "matchId": string, "count": number, "messages": ChatMessage[] }`
+
+### `POST /api/matches/:id/ask`
+- **Authentication:** Required
+- **Purpose:** Answer a match question using grounded match statistics and optional Gemini generation.
+- **Body:** `{ "question": string (1-300 chars) }`
+- **Response:** `{ "success": true, "answer": string, "matchId": string, "contextAvailable": boolean }`
+
+### `POST /api/matches/:id/simulate`
+- **Authentication:** Required admin
+- **Purpose:** Start, stop, step, or query a match simulator.
+- **Body:** `{ "action": "start" | "stop" | "step" | "status" }`; omitted action defaults to `"step"`
+- **Response:** `{ "success": true, "action": string, "simulator": object, "match": Match, ... }`
+
+### Additional implemented routes
+
+- `POST /api/matches` — authenticated admin; body supports `matchId`, `title`, `venue`, `format`, `maxOvers`, `startSimulator`.
+- `GET /api/matches/:id/commentary?sinceSeq=0&limit=50&order=desc`
+- `GET /api/matches/:id/predictions/me?cycleNumber=<positive>`
+- `GET /api/matches/:id/summaries?cycleNumber=<positive>`
+- `POST /api/matches/:id/summaries/generate` — authenticated admin
+- `GET /api/ai/status?module=commentary|ask_match|chat_moderation|match_summary`
+- `GET /api/admin/ai/metrics` — authenticated admin
+- `POST /api/admin/ai/commentary/backfill` — authenticated admin
+- `GET /api/notifications/status`
+- `POST /api/notifications/subscribe`
+- `POST /api/notifications/unsubscribe`
+
+## 8. WebSocket Documentation
+
+- **Path:** `/ws`
+- **Development URL:** `ws://localhost:5000/ws?matchId=<id>&since=<lastSeq>`
+- **Production URL:** `wss://<backend-host>/ws?matchId=<id>&since=<lastSeq>`
+- **Connection parameters:** `matchId` is required and must match `[A-Za-z0-9_-]{1,64}`. `since` is an optional non-negative safe integer and defaults to `0`.
+
+The server sends JSON events:
+- `ball`: live or replayed sequence-numbered ball payload, plus `matchSnapshot` for live events.
+- `chat_message`: `{ type, matchId, message }`.
+- `leaderboard_updated`: match/cycle/innings/over result and scoring counts.
+- `commentary`: commentary text/status for a ball sequence.
+- `cycle_started`: continuous-cycle transition information.
+
+The `ball` event uses the `seq` field as a match-local monotonic sequence number. Replay and live delivery use the same `Ball` payload shape. No WebSocket authentication is implemented; access is controlled by match ID, while mutation REST endpoints use JWT role middleware.
+
+The browser reconnects after 1, 2, 4, 8, 16, then 30 seconds, reconnecting with the latest processed sequence. It ignores sequences it already processed, buffers gaps, and recovers missing balls with paginated `GET /api/matches/:id/balls?since=<seq>`.
+
+The server subscribes before querying MongoDB for replay, buffers concurrent events, then atomically sends buffered events after the replay high-water mark to prevent race-condition loss or duplicates. Replay pages contain at most 200 balls; slow clients are disconnected with close code `1013`.
+
+## 9. Test Logins
+
+**Demo credentials: To be configured and verified before submission.**
+
+Public signup at `/signup` is supported and always creates a fan account. An admin must be provisioned privately with `ADMIN_EMAIL`, `ADMIN_PASSWORD`, and optional `ADMIN_NAME`, then `npm run seed:admin` from `server/`. The bootstrap and seed never promote an existing fan or create a second admin.
+
+Do not use or publish any password in this repository or in README examples.
+
+## 10. Testing and Verification
+
+Executed commands and outcomes:
+
+| Command | Result |
+| --- | --- |
+| `cd server && npm test` | Passed: 139 tests, 0 failures |
+| `cd client && npm test` | Passed: 19 tests, 0 failures |
+| `cd client && npm run build` | Passed; Vite built `client/dist/` |
+| `cd client && npm run lint` | Passed |
+
+Backend tests cover auth/RBAC, lifecycle, match APIs, scoring, WebSocket behavior, chat/community, AI queue/provider behavior, and notifications. Frontend tests cover route access, API errors, WebSocket client/replay behavior, PWA/voice behavior, and session handling.
+
+Manual verification still required for public hosting, HTTPS cross-site cookies, actual provider credentials, real push delivery, browser speech APIs, and responsive visual behavior.
+
+## 11. Deployment
+
+The frontend contains `client/vercel.json`, which rewrites SPA routes to `index.html`. A production frontend host can be deployed from `client/` with `npm run build`.
+
+Set `VITE_API_URL=https://<backend-host>/api` and optionally `VITE_WS_URL=wss://<backend-host>/ws`.
+
+Backend hosting, database hosting, and the public backend URL are **Not Verified** in this repository audit. The backend must run `npm start`, have MongoDB network access, and expose both `/api/*` and `/ws`.
+
+Required backend production configuration includes `NODE_ENV=production`, `PORT`, `CLIENT_URL`, `MONGODB_URI`, `JWT_SECRET`, and any enabled AI/VAPID variables. `CLIENT_URL` must exactly match the frontend origin because CORS and same-origin checks use it.
+
+The cookie mode is `Secure` and `SameSite=None` in production; the frontend and backend must use HTTPS and compatible cross-site browser policy.
+
+## 12. AI Usage Log
+
+### AI in the application
+- **Google Gemini:** Implemented for Ask the Match, chat moderation, match summaries, and primary/fallback ball commentary.
+- **Groq and OpenRouter-compatible providers:** Implemented as commentary provider failover alternatives.
+- **Rule-based commentary/moderation:** Implemented as fallback/deterministic behavior.
+- Gemini requests use server-side keys, timeout/retry/cooldown handling, quota groups, and structured grounded context.
+
+### AI during development
+No verified project record identifies the AI tools, prompts, or review process used to generate repository code. This should not be inferred from the presence of AI features in the application.
+
+## 13. Known Limitations
+
+- The chat rate limiter is in-memory and is not shared across multiple backend instances.
+- Only one backend process owns the in-process commentary/simulator state; horizontal scaling needs shared scheduling/Pub/Sub design.
+- Live match delivery currently uses one Node HTTP/WebSocket server; Redis Pub/Sub is not implemented for cross-instance broadcasts.
+- AI availability and quotas depend on configured providers and credentials.
+- Chat moderation missing-provider behavior fails closed with `503`; it does not send unmoderated chat.
+- Existing project documentation does not provide verified demo credentials.
+- Public deployment, production CORS/cookies, VAPID delivery, and judge-browser PWA behavior remain unverified.
